@@ -27,6 +27,11 @@
           "description": "buffer name -> store field path(s) the rule's selectors resolve to.",
           "additionalProperties": { "type": "array", "items": { "type": "string" } }
         },
+        "keyword_fields": {
+          "type": "array",
+          "description": "OpenSearch field paths visible to parent-document queries that index every whole source string without analysis, normalization, or omission.",
+          "items": { "type": "string" }
+        },
         "sources": { "type": "array", "items": { "$ref": "#/$defs/source" } }
       }
     },

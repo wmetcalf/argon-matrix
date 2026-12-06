@@ -134,12 +134,12 @@ pub struct ScanLimits {
     pub max_hash_radius: Option<usize>,
 }
 
-/// Counts of fail-safe caps that fired during a scan — surfaced by
+/// Counts of fail-safe caps and matcher errors during a scan — surfaced by
 /// [`crate::RuleSet::scan_with_diagnostics`] so a host can see when a document was
 /// only PARTIALLY processed (a cap hit reads as "incomplete", not "clean coverage")
 /// and log it / record it in a Safety Label, rather than a silent truncation. All
 /// zero on an unbounded / within-limits scan.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 pub struct ScanDiagnostics {
     /// Sub-trees cut at the structured-flatten depth cap (from the document build;
     /// see [`crate::Document::flatten_truncations`]).
@@ -147,6 +147,12 @@ pub struct ScanDiagnostics {
     /// Distinct nodes skipped from matching because they exceed `max_node_bytes`
     /// (Stage-1 prefilter, Stage-2, and same-group eval all honor the cap).
     pub nodes_over_max_bytes: usize,
+    /// Derived capture nodes lost to the per-rule count or node byte caps.
+    pub derived_nodes_omitted: usize,
+    /// Regex evaluations that returned an engine error, such as a match limit.
+    pub regex_errors: usize,
+    /// Balanced extraction work skipped by a span count, length, or depth cap.
+    pub balanced_extracts_capped: usize,
     /// `for`-loop integer-range iterations clamped at `max_for_iterations`.
     pub for_iterations_clamped: usize,
     /// Perceptual-hash BK-tree queries whose radius was clamped at `max_hash_radius`
@@ -155,18 +161,22 @@ pub struct ScanDiagnostics {
 }
 
 impl ScanDiagnostics {
-    /// Whether ANY fail-safe cap fired (the document was not fully processed). Use
-    /// this as the gate for surfacing diagnostics so a future cap added here is
-    /// covered automatically (no per-field list to keep in sync).
+    /// Whether a fail-safe cap or engine error prevented a complete scan.
     pub fn any_capped(&self) -> bool {
         let ScanDiagnostics {
             flatten_truncations,
             nodes_over_max_bytes,
+            derived_nodes_omitted,
+            regex_errors,
+            balanced_extracts_capped,
             for_iterations_clamped,
             hash_radius_clamped,
         } = self;
         *flatten_truncations > 0
             || *nodes_over_max_bytes > 0
+            || *derived_nodes_omitted > 0
+            || *regex_errors > 0
+            || *balanced_extracts_capped > 0
             || *for_iterations_clamped > 0
             || *hash_radius_clamped > 0
     }

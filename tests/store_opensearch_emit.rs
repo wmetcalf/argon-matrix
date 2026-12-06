@@ -18,7 +18,9 @@ fn compact(v: &serde_json::Value) -> String {
 // A mapped literal → a case-sensitive substring wildcard on the concrete field.
 #[test]
 fn mapped_literal_becomes_wildcard() {
-    let m = FieldMapping::identity("__any__").map_name("signature", ["signatures.name"]);
+    let m = FieldMapping::identity("__any__")
+        .map_name("signature", ["signatures.name"])
+        .set_kind("signatures.name", FieldKind::Keyword);
     let e = OpenSearchEmitter::new(m);
     let q = e
         .query(&ir(r#"[{"id":"x","name":"n","category":"c","severity":50,
@@ -30,13 +32,27 @@ fn mapped_literal_becomes_wildcard() {
     );
 }
 
+#[test]
+fn source_prefilter_leaves_array_paths_to_the_matcher() {
+    let mapping = FieldMapping::identity("__any__")
+        .map_path("entries[*].label", "entries.label")
+        .set_kind("entries.label", FieldKind::Keyword);
+    let e = OpenSearchEmitter::new(mapping);
+    let r = ir(r#"[{"id":"x","name":"n","category":"c","severity":50,
+        "strings":{"m":{"path":"entries[*].label","content":"ready"}},"condition":"m"}]"#);
+    assert!(e.query(&r).is_some());
+    assert!(e.source_query(&r).is_none());
+}
+
 // `a and b` → the two predicate groups are AND-ed (`bool.must`): a candidate must
 // match both, not either (the tight narrowing).
 #[test]
 fn clause_ands_predicate_groups() {
     let m = FieldMapping::identity("__any__")
         .map_name("signature", ["signatures.name"])
-        .map_name("fname", ["target.file.name"]);
+        .set_kind("signatures.name", FieldKind::Keyword)
+        .map_name("fname", ["target.file.name"])
+        .set_kind("target.file.name", FieldKind::Keyword);
     let e = OpenSearchEmitter::new(m);
     let q = e
         .query(&ir(r#"[{"id":"x","name":"n","category":"c","severity":50,
@@ -76,6 +92,7 @@ fn any_buffer_is_unpushable() {
 fn negation_emits_no_term() {
     let m = FieldMapping::identity("__any__")
         .map_name("sig", ["signatures.name"])
+        .set_kind("signatures.name", FieldKind::Keyword)
         .map_name("allow", ["info.allowlisted"]);
     let e = OpenSearchEmitter::new(m);
     let q = e
@@ -97,7 +114,9 @@ fn negation_emits_no_term() {
 // Wildcard metacharacters in a literal are escaped.
 #[test]
 fn wildcard_metachars_escaped() {
-    let m = FieldMapping::identity("__any__").map_name("uri", ["network.http.uri"]);
+    let m = FieldMapping::identity("__any__")
+        .map_name("uri", ["network.http.uri"])
+        .set_kind("network.http.uri", FieldKind::Keyword);
     let e = OpenSearchEmitter::new(m);
     let q = e
         .query(&ir(r#"[{"id":"x","name":"n","category":"c","severity":50,
@@ -124,20 +143,17 @@ fn eq_on_keyword_becomes_term() {
     assert_eq!(compact(&q), r#"{"term":{"protocol":"rdp"}}"#);
 }
 
-// The same equality on a TEXT (analyzed) field falls back to a sound substring
-// wildcard (equality ⊆ contains).
 #[test]
-fn eq_on_text_falls_back_to_wildcard() {
-    let m = FieldMapping::identity("__any__").map_name("protocol", ["protocol"]);
-    let e = OpenSearchEmitter::new(m);
-    let q = e
-        .query(&ir(r#"[{"id":"x","name":"n","category":"c","severity":50,
-            "strings":{"m":{"buffer":"protocol","eq":"rdp"}},"condition":"m"}]"#))
-        .unwrap();
-    assert_eq!(
-        compact(&q),
-        r#"{"wildcard":{"protocol":{"value":"*rdp*"}}}"#
-    );
+fn analyzed_text_remains_confirm_only() {
+    let mapping = FieldMapping::identity("__any__").map_name("message", ["message"]);
+    let emitter = OpenSearchEmitter::new(mapping);
+    for predicate in [r#""eq":"New York""#, r#""content":"New York""#] {
+        let rules = format!(
+            r#"[{{"id":"x","name":"n","category":"c","severity":50,
+            "strings":{{"m":{{"buffer":"message",{predicate}}}}},"condition":"m"}}]"#
+        );
+        assert!(emitter.query(&ir(&rules)).is_none(), "{predicate}");
+    }
 }
 
 // A numeric range on a NUMERIC field → a `range` query.
@@ -207,7 +223,9 @@ fn in_set_on_keyword_becomes_should_of_terms() {
 fn partial_alternative_group_dropped_not_anded() {
     let m = FieldMapping::identity("__any__")
         .map_name("gate", ["gate"])
-        .map_name("proto", ["proto"]); // proto left Text → numeric member inexpressible
+        .set_kind("gate", FieldKind::Keyword)
+        .map_name("proto", ["proto"])
+        .set_kind("proto", FieldKind::Keyword);
     let e = OpenSearchEmitter::new(m);
     let q = e
         .query(&ir(r#"[{"id":"x","name":"n","category":"c","severity":50,
@@ -219,7 +237,7 @@ fn partial_alternative_group_dropped_not_anded() {
     assert!(s.contains("alpha"), "gate group kept: {s}");
     assert!(
         !s.contains("rdp"),
-        "partial group (rdp expressible, 6 not) must be dropped, not AND-ed: {s}"
+        "the group with an unsupported member must be omitted: {s}"
     );
 }
 
@@ -229,7 +247,9 @@ fn partial_alternative_group_dropped_not_anded() {
 fn ascii_wide_partial_group_dropped() {
     let m = FieldMapping::identity("__any__")
         .map_name("gate", ["gate"])
-        .map_name("blob", ["blob"]);
+        .set_kind("gate", FieldKind::Keyword)
+        .map_name("blob", ["blob"])
+        .set_kind("blob", FieldKind::Keyword);
     let e = OpenSearchEmitter::new(m);
     let q = e
         .query(&ir(r#"[{"id":"x","name":"n","category":"c","severity":50,
@@ -248,7 +268,9 @@ fn ascii_wide_partial_group_dropped() {
 #[test]
 fn query_union_bool_should() {
     let e = OpenSearchEmitter::new(
-        FieldMapping::identity("__any__").map_name("sig", ["signatures.name"]),
+        FieldMapping::identity("__any__")
+            .map_name("sig", ["signatures.name"])
+            .set_kind("signatures.name", FieldKind::Keyword),
     );
     let rules = parse_ruleset(
         r#"[

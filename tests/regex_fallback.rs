@@ -90,3 +90,13 @@ fn engine_override_fancy_accepts_lookaround() {
         1
     );
 }
+
+#[test]
+fn fancy_hex_escape_matches_a_text_character() {
+    let r = r#"[{"id":"fancy-accent","name":"n","category":"c","severity":10,
+        "strings":{"p":{"buffer":"*","re":"\\xE9tage","engine":"fancy"}},
+        "condition":"p"}]"#;
+    let rs = RuleSet::compile(parse_ruleset(r).unwrap()).unwrap();
+    let doc = Document::from_json(&serde_json::json!({"label":"premier étage"}));
+    assert_eq!(rs.scan(&doc).len(), 1);
+}

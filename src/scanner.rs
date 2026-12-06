@@ -7,15 +7,16 @@
 //! condition are evaluated, and a [`Detection`] is emitted on a match.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::io::{self, Read};
 
 use crate::config::Config;
 use crate::dsl::{parse_ruleset_with, DslError};
 use crate::hashindex::{HashAnchor, HashIndex};
-use crate::matcher::CmpOp;
+use crate::matcher::{CmpOp, Matcher, RegexEngine};
 use crate::model::{Document, Node, Selector, Value};
 use crate::mpm::Mpm;
 use crate::rule::{
-    Condition, Detection, ForBinding, ForQuant, IntExpr, Level, OnMissing, Predicate, Rule,
+    Condition, Detection, ForBinding, ForQuant, IntExpr, Level, OnMissing, Predicate, Quant, Rule,
     SameGroup, Scope, StateOp,
 };
 use crate::state::StateStore;
@@ -91,6 +92,8 @@ pub struct ScanScratch {
     /// `for`-loop iterations clamped at `max_for_iterations` during the last scan
     /// (read by [`RuleSet::scan_with_diagnostics`]).
     for_iterations_clamped: usize,
+    /// Derived capture nodes omitted during the last scan.
+    derived_nodes_omitted: usize,
     /// BK-tree hash queries clamped at `max_hash_radius` during the last scan.
     hash_radius_clamped: usize,
 }
@@ -102,6 +105,7 @@ thread_local! {
     /// concurrent scans on other threads are isolated. `scan_impl` resets it at the
     /// start and copies it into the scratch at the end.
     static FOR_CLAMPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static DERIVED_OMITTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Per-rule profiling counters accumulated across [`RuleSet::scan_profiled`]
@@ -403,24 +407,45 @@ impl RuleSet {
             .collect()
     }
 
-    /// Scan a byte STREAM in overlapping windows without materializing it all — for
-    /// large files / downloads (e.g. the browser download scanner). Returns the SET of
-    /// rule ids that fired ANYWHERE in the stream (offsets are window-local under
-    /// streaming, so a boolean-per-rule result is what's meaningful).
+    /// Scan a byte stream and return the set of matching rule IDs.
     ///
-    /// `overlap` bytes carry across each chunk boundary, so a match spanning a boundary
-    /// is still caught **as long as its portion before the boundary is ≤ `overlap`** —
-    /// in practice set `overlap` to at least your longest expected literal/hex match. A
-    /// longer match straddling a boundary can be missed: a documented, bounded
-    /// approximation, not a silent one. The scratch/candidacy state is reused across
-    /// windows, so throughput matches the streaming single-doc path.
-    pub fn scan_reader<R: std::io::Read>(
+    /// Simple existence rules with no positional or boundary requirements run in
+    /// overlapping windows. Set `overlap` to cover the longest expected match
+    /// that could straddle a window boundary. Overlap is capped at `chunk_size`.
+    ///
+    /// Rules that need whole-input context, such as whole-word matches,
+    /// anchored regexes, or occurrence counts, buffer the complete input and
+    /// scan it once. With `max_node_bytes` configured, that path returns an
+    /// error if the input exceeds the limit.
+    pub fn scan_reader<R: Read>(
         &self,
         name: &str,
         mut reader: R,
         chunk_size: usize,
         overlap: usize,
-    ) -> std::io::Result<std::collections::BTreeSet<String>> {
+    ) -> io::Result<std::collections::BTreeSet<String>> {
+        if !self.rules.iter().all(window_safe_rule) {
+            let mut data = Vec::new();
+            if let Some(max) = self.limits.max_node_bytes {
+                (&mut reader)
+                    .take((max as u64).saturating_add(1))
+                    .read_to_end(&mut data)?;
+                if data.len() > max {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "input exceeds max_node_bytes for whole-input matching",
+                    ));
+                }
+            } else {
+                reader.read_to_end(&mut data)?;
+            }
+            return Ok(self
+                .scan(&Document::from_bytes(name, data))
+                .into_iter()
+                .map(|detection| detection.rule_id)
+                .collect());
+        }
+
         let chunk = chunk_size.max(1);
         let ov = overlap.min(chunk);
         let mut fired = std::collections::BTreeSet::new();
@@ -447,17 +472,18 @@ impl RuleSet {
         Ok(fired)
     }
 
-    /// Scan, also returning [`ScanDiagnostics`] — the fail-safe caps that fired, so a
+    /// Scan, also returning [`ScanDiagnostics`] — caps and matcher errors, so a
     /// host can tell a within-limits scan from one where the document was only
-    /// PARTIALLY processed (flatten truncation, oversized nodes skipped, `for`-loops
-    /// clamped) and surface that rather than treat a capped scan as clean coverage.
+    /// PARTIALLY processed (flatten truncation, skipped nodes, omitted derived
+    /// buffers, or clamped `for` loops) and surface that incomplete result.
     /// `scan` itself stays the zero-overhead hot path.
     pub fn scan_with_diagnostics(
         &self,
         doc: &Document,
     ) -> (Vec<Detection>, crate::config::ScanDiagnostics) {
         let mut scratch = ScanScratch::default();
-        let detections = self.scan_with(doc, &mut scratch);
+        let (detections, matcher) =
+            crate::matcher::with_matcher_diagnostics(|| self.scan_with(doc, &mut scratch));
         let nodes_over_max_bytes = match self.limits.max_node_bytes {
             Some(_) => doc
                 .nodes
@@ -469,6 +495,9 @@ impl RuleSet {
         let diagnostics = crate::config::ScanDiagnostics {
             flatten_truncations: doc.flatten_truncations(),
             nodes_over_max_bytes,
+            derived_nodes_omitted: scratch.derived_nodes_omitted,
+            regex_errors: matcher.regex_errors,
+            balanced_extracts_capped: matcher.balanced_extracts_capped,
             for_iterations_clamped: scratch.for_iterations_clamped,
             hash_radius_clamped: scratch.hash_radius_clamped,
         };
@@ -506,6 +535,7 @@ impl RuleSet {
         prof: &mut P,
     ) -> Vec<Detection> {
         FOR_CLAMPS.with(|c| c.set(0)); // reset the per-scan for-clamp counter
+        DERIVED_OMITTED.with(|count| count.set(0));
         self.mark_candidates(doc, scratch);
         // Stage 2: full evaluation of each candidate, in cross-rule dependency order
         // (a referent before its referrer) so `Condition::RuleRef` reads a known
@@ -530,6 +560,7 @@ impl RuleSet {
         // Restore declaration order for output (eval ran in dependency order).
         tagged.sort_by_key(|(ri, _)| *ri);
         scratch.for_iterations_clamped = FOR_CLAMPS.with(|c| c.get());
+        scratch.derived_nodes_omitted = DERIVED_OMITTED.with(|count| count.get());
         tagged.into_iter().flat_map(|(_, dets)| dets).collect()
     }
 
@@ -704,7 +735,8 @@ impl RuleSet {
     /// this with `ORDER BY ts`; the in-memory [`EventBatch::sorted_by_ts`] sorts for
     /// you). This is the generic driver behind store pushdown: the source can be an
     /// in-memory batch or a database cursor that streams rows without loading the
-    /// whole corpus into memory.
+    /// whole corpus into memory. Use [`Self::try_scan_stream`] for sources that
+    /// can fail while reading.
     pub fn scan_stream<S: EventStream>(
         &self,
         stream: &mut S,
@@ -715,6 +747,21 @@ impl RuleSet {
             out.extend(self.scan_stateful(&doc, store));
         }
         out
+    }
+
+    /// Scan ordered events and report source failures separately from exhaustion.
+    /// The supplied state reflects the events already consumed if the source
+    /// fails. Start with a fresh stream and state to retry from the beginning.
+    pub fn try_scan_stream<S: EventStream>(
+        &self,
+        stream: &mut S,
+        store: &mut dyn StateStore,
+    ) -> Result<Vec<Detection>, String> {
+        let mut out = Vec::new();
+        while let Some(doc) = stream.try_next_event()? {
+            out.extend(self.scan_stateful(&doc, store));
+        }
+        Ok(out)
     }
 
     /// The correlation key for one event: the joined tuple of the rule's `key`
@@ -937,7 +984,21 @@ impl RuleSet {
             }
             let mut produced = produced;
             if let Some(cap) = self.limits.max_derived_nodes {
-                produced.truncate(cap.saturating_sub(derived.len()));
+                let remaining = cap.saturating_sub(derived.len());
+                let omitted = produced.len().saturating_sub(remaining);
+                if omitted > 0 {
+                    DERIVED_OMITTED.with(|count| count.set(count.get().saturating_add(omitted)));
+                    produced.truncate(remaining);
+                }
+            }
+            if self.limits.max_node_bytes.is_some() {
+                let oversized = produced
+                    .iter()
+                    .filter(|node| node_over_limit(node, self.limits.max_node_bytes))
+                    .count();
+                if oversized > 0 {
+                    DERIVED_OMITTED.with(|count| count.set(count.get().saturating_add(oversized)));
+                }
             }
             derived.extend(produced);
             if !iter_paths.is_empty() {
@@ -1557,11 +1618,32 @@ pub struct CorrelationTrace {
 pub trait EventStream {
     /// The next event in order, or `None` at the end of the stream.
     fn next_event(&mut self) -> Option<Document>;
+
+    /// The next event in order, with an explicit error on a read failure.
+    /// Infallible sources can use the default implementation.
+    fn try_next_event(&mut self) -> Result<Option<Document>, String> {
+        Ok(self.next_event())
+    }
+
+    /// Whether all remaining events have a usable numeric value for every
+    /// selector's first match. Sources without this guarantee return `false` so
+    /// correlation can preserve original ingest sequence timestamps.
+    fn has_explicit_timestamps(&self, _selectors: &[&Selector]) -> bool {
+        false
+    }
 }
 
 impl EventStream for Box<dyn EventStream> {
     fn next_event(&mut self) -> Option<Document> {
         (**self).next_event()
+    }
+
+    fn try_next_event(&mut self) -> Result<Option<Document>, String> {
+        (**self).try_next_event()
+    }
+
+    fn has_explicit_timestamps(&self, selectors: &[&Selector]) -> bool {
+        (**self).has_explicit_timestamps(selectors)
     }
 }
 
@@ -1597,6 +1679,50 @@ impl EventBatch {
 impl EventStream for EventBatch {
     fn next_event(&mut self) -> Option<Document> {
         self.events.next()
+    }
+
+    fn has_explicit_timestamps(&self, selectors: &[&Selector]) -> bool {
+        self.events.as_slice().iter().all(|doc| {
+            selectors.iter().all(|selector| {
+                doc.nodes
+                    .iter()
+                    .find(|node| selector.matches(node))
+                    .and_then(|node| value_u64(&node.value))
+                    .is_some()
+            })
+        })
+    }
+}
+
+fn window_safe_rule(rule: &Rule) -> bool {
+    let [predicate] = rule.predicates.as_slice() else {
+        return false;
+    };
+    if rule.scope.is_some()
+        || predicate.quant != Quant::Any
+        || !matches!(&rule.condition, Condition::Pred(name) if name == &predicate.name)
+    {
+        return false;
+    }
+
+    match &predicate.matcher {
+        Matcher::Content {
+            fullword: false, ..
+        } => !predicate.matcher.is_match(&Value::Bytes(Vec::new())),
+        Matcher::Hex { matcher, .. }
+        | Matcher::Regex {
+            engine: RegexEngine::Linear(matcher),
+            fullword: false,
+            ..
+        } => {
+            !matcher.is_match(b"")
+                && regex_syntax::ParserBuilder::new()
+                    .utf8(false)
+                    .build()
+                    .parse(matcher.as_str())
+                    .is_ok_and(|hir| hir.properties().look_set().is_empty())
+        }
+        _ => false,
     }
 }
 

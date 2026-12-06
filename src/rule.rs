@@ -2,8 +2,8 @@
 
 use std::collections::HashSet;
 
-use crate::matcher::{CmpOp, CmpVal, Matcher};
-use crate::model::{Document, Node, Selector};
+use crate::matcher::{CmpOp, CmpVal, Matcher, RegexEngine};
+use crate::model::{Document, Node, Selector, Value};
 
 /// How a predicate quantifies over the set of nodes its selector picks out.
 /// All variants short-circuit.
@@ -1294,14 +1294,58 @@ impl Rule {
         Vec::new()
     }
 
-    /// True when a *matching* predicate guarantees its atom is PRESENT in some
-    /// selected node — i.e. its atom is a sound presence anchor. False only for
-    /// `Quant::None`, which is satisfied precisely when the content is ABSENT:
-    /// anchoring on its presence would invert the rule and drop true matches (it is
-    /// confirmed in Stage 2, like a negation). `Any`/`All`/`AtLeast` all require ≥1
-    /// matching node (even `AtLeast(0)` — the count is checked only after a match).
-    fn can_anchor(p: &Predicate) -> bool {
+    /// Captures backed by Fancy's lossy UTF-8 projection can contain bytes
+    /// absent from the document. Follow capture producers that can read them:
+    /// even a byte-preserving capture can inherit projected bytes.
+    fn projected_captures(&self) -> Vec<Node> {
+        let mut names = HashSet::new();
+        let mut add_captures = |captures: Vec<String>, projected: &mut Vec<Node>| {
+            projected.extend(captures.into_iter().filter_map(|name| {
+                let buffer = format!("cap:{name}");
+                names.insert(buffer.clone()).then(|| Node {
+                    path: buffer.clone(),
+                    name: buffer,
+                    depth: 0,
+                    value: Value::Null,
+                })
+            }));
+        };
+        let mut projected = Vec::new();
+        let mut other_producers = Vec::new();
+        for p in &self.predicates {
+            let captures = p.matcher.produced_captures();
+            if matches!(
+                p.matcher,
+                Matcher::Regex {
+                    engine: RegexEngine::Fancy(_),
+                    ..
+                }
+            ) {
+                add_captures(captures, &mut projected);
+            } else if !captures.is_empty() {
+                other_producers.push((&p.selector, captures));
+            }
+        }
+
+        let mut index = 0;
+        while index < projected.len() {
+            for (selector, captures) in &mut other_producers {
+                if !captures.is_empty() && selector.matches(&projected[index]) {
+                    add_captures(std::mem::take(captures), &mut projected);
+                }
+            }
+            index += 1;
+        }
+        projected
+    }
+
+    /// A predicate can anchor on its presence only if a true result requires a
+    /// matching node and the node's bytes can be found in the original document.
+    fn can_anchor(p: &Predicate, projected_captures: &[Node]) -> bool {
         !matches!(p.quant, Quant::None)
+            && !projected_captures
+                .iter()
+                .any(|node| p.selector.matches(node))
     }
 
     /// Sound Stage-1 anchors for this rule: literal atoms (→ the MPM prefilter)
@@ -1334,6 +1378,7 @@ impl Rule {
         if clauses.is_empty() {
             return None; // condition is unsatisfiable / always-false
         }
+        let projected_captures = self.projected_captures();
         let mut atoms = Vec::new();
         let mut hashes = Vec::new();
         for clause in &clauses {
@@ -1349,8 +1394,8 @@ impl Rule {
                 // atom is tagged with its predicate's selector so the MPM can be
                 // partitioned per target buffer.
                 for p in self.anchor_predicates(name) {
-                    if !Self::can_anchor(p) {
-                        continue; // Quant::None asserts ABSENCE → never a presence anchor
+                    if !Self::can_anchor(p, &projected_captures) {
+                        continue;
                     }
                     let group: Vec<(Selector, Vec<u8>)> = p
                         .matcher
@@ -1395,6 +1440,7 @@ impl Rule {
         if clauses.is_empty() {
             return None; // condition is unsatisfiable / always-false
         }
+        let projected_captures = self.projected_captures();
         let mut out = Vec::with_capacity(clauses.len());
         for clause in &clauses {
             // One AnchorGroup per positive predicate (its anchors are alternatives,
@@ -1406,14 +1452,14 @@ impl Rule {
                     continue; // negation NEVER anchors a store query (would drop true matches)
                 }
                 for p in self.anchor_predicates(name) {
-                    if !Self::can_anchor(p) {
-                        continue; // Quant::None asserts ABSENCE → never a presence anchor
+                    if !Self::can_anchor(p, &projected_captures) {
+                        continue;
                     }
                     let mut g = AnchorGroup::default();
                     let nocase = matches!(p.matcher, Matcher::Content { nocase: true, .. });
                     // A `cap:<name>` buffer is a Stage-2 DERIVED node (a regex
                     // capture) that does NOT exist in the stored document at Stage 1.
-                    // Its matched bytes are a substring of the (present) SOURCE node,
+                    // Its matched bytes are a substring of a source node when it can anchor,
                     // so route the predicate's literal atoms to `Any` ("appears
                     // somewhere") — mirroring the in-process Any-MPM routing in
                     // `scanner.rs`. Without this, the new AND-of-groups would require
@@ -1488,6 +1534,11 @@ impl Rule {
                     // disjunction, so this is sound: a true match equals some member,
                     // whose anchor is present.
                     if let Matcher::InSet { values } = &p.matcher {
+                        // There is no boolean anchor. Narrowing only the other
+                        // members would exclude a valid match of this predicate.
+                        if values.iter().any(|m| matches!(m, CmpVal::Bool(_))) {
+                            continue;
+                        }
                         for m in values {
                             match m {
                                 CmpVal::Str(s) => g.equals.push(EqAnchor {
@@ -1499,8 +1550,6 @@ impl Rule {
                                     op: CmpOp::Eq,
                                     value: m.clone(),
                                 }),
-                                // A bool set member has no byte/numeric anchor → no
-                                // sound store narrowing (Stage 2 confirms in-process).
                                 CmpVal::Bool(_) => {}
                             }
                         }

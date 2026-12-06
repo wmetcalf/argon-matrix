@@ -110,7 +110,7 @@ pub use store_live::build_correlation_backend;
 #[cfg(feature = "mongo-live")]
 pub use store_live::{MongoBackend, MongoCorrelationBackend, MongoEventStream};
 #[cfg(feature = "os-live")]
-pub use store_live::{OpenSearchBackend, OpenSearchCorrelationBackend};
+pub use store_live::{OpenSearchBackend, OpenSearchCorrelationBackend, OpenSearchScanError};
 #[cfg(feature = "pg-live")]
 pub use store_live::{
     PostgresBackend, PostgresCorrelationBackend, PostgresEventStream, PostgresNativeBackend,

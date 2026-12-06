@@ -92,7 +92,9 @@ pub enum FieldKind {
     /// Analyzed/tokenized text (full-text phrase probes).
     #[default]
     Text,
-    /// Exact / not-analyzed string (substring via wildcard, equality via term).
+    /// Whole-value string indexed without analysis, normalization, or omission.
+    /// For OpenSearch, this attests that root queries see the whole value on the
+    /// parent document. Use `Text` for nested-only values.
     Keyword,
     /// Numeric field (range/equality).
     Numeric,
@@ -736,14 +738,11 @@ fn mongo_regex(bytes: &[u8]) -> Option<String> {
 /// Lowers a rule prefilter IR into an OpenSearch / Elasticsearch query DSL
 /// (`serde_json::Value`). Pure emitter — no client.
 ///
-/// A recall-complete over-approximation: literal anchors become case-sensitive
-/// substring `wildcard` probes (`*<escaped>*`, recall-complete on keyword fields,
-/// like the Mongo emitter's `$regex`); `Exists` becomes an `exists` query. Within
-/// a clause and across clauses, terms are OR-ed via `bool.should` +
-/// `minimum_should_match: 1`. It NEVER emits `must_not` (negation is confirmed in
-/// Stage 2), drops nocase / non-text literals and atoms that resolve only to the
-/// catch-all `any_field` (OpenSearch has no all-field probe), and returns `None`
-/// for a rule whose any clause cannot be expressed (full-window).
+/// Literal anchors become substring wildcard probes only on fields declared
+/// whole-value strings. Wildcards match terms, so applying one to analyzed text
+/// can lose matches across token boundaries. If a predicate group cannot be
+/// expressed for every alternative, omit that group. If a clause then has no
+/// groups, return `None` so the caller scans the full window.
 pub struct OpenSearchEmitter {
     mapping: FieldMapping,
 }
@@ -753,8 +752,13 @@ impl OpenSearchEmitter {
         OpenSearchEmitter { mapping }
     }
 
-    /// The query DSL for one rule, or `None` if it cannot be soundly narrowed.
+    /// The query DSL for one rule when indexed values faithfully represent source
+    /// presence and number semantics. For general `_source` scans use [`Self::source_query`].
     pub fn query(&self, ir: &RulePrefilterIr) -> Option<serde_json::Value> {
+        self.query_impl(ir, false)
+    }
+
+    fn query_impl(&self, ir: &RulePrefilterIr, conservative: bool) -> Option<serde_json::Value> {
         let mut clauses: Vec<serde_json::Value> = Vec::new();
         for clause in &ir.clauses {
             // `should` (OR) within each group, `must` (AND) across groups — the
@@ -762,6 +766,13 @@ impl OpenSearchEmitter {
             // (recall-safe), not AND-ed.
             let mut group_qs: Vec<serde_json::Value> = Vec::new();
             for group in &clause.groups {
+                // For complete source scans, indexed presence is insufficient
+                // (null and other source values may be omitted), and native
+                // numeric ranges can round differently from Argon. Omit the
+                // whole OR group so other alternatives cannot narrow it.
+                if conservative && (!group.exists.is_empty() || !group.ranges.is_empty()) {
+                    continue;
+                }
                 let mut terms: Vec<serde_json::Value> = Vec::new();
                 // A group is AND-ed only if EVERY alternative is expressible; a
                 // partial group (some alternative dropped — e.g. a NUL-bearing wide
@@ -772,9 +783,14 @@ impl OpenSearchEmitter {
                     let pat = (!lit.nocase)
                         .then(|| os_wildcard_pattern(&lit.bytes))
                         .flatten();
-                    let fields = self.real_fields(&lit.field);
+                    let fields = self.real_fields(&lit.field, conservative);
                     match pat {
-                        Some(pat) if !fields.is_empty() => {
+                        Some(pat)
+                            if !fields.is_empty()
+                                && fields.iter().all(|field| {
+                                    self.mapping.kind(field) == FieldKind::Keyword
+                                }) =>
+                        {
                             for f in fields {
                                 terms.push(os_wildcard(&f, &pat));
                             }
@@ -783,13 +799,13 @@ impl OpenSearchEmitter {
                     }
                 }
                 for eq in &group.equals {
-                    complete &= self.os_equals(eq, &mut terms);
+                    complete &= self.os_equals(eq, &mut terms, conservative);
                 }
                 for r in &group.ranges {
                     complete &= self.os_range(r, &mut terms);
                 }
                 for sel in &group.exists {
-                    let fields = self.real_fields(sel);
+                    let fields = self.real_fields(sel, conservative);
                     if fields.is_empty() {
                         complete = false;
                     }
@@ -809,28 +825,32 @@ impl OpenSearchEmitter {
         Some(os_bool_should(clauses))
     }
 
-    /// A whole-value equality anchor → exact `term` on a keyword/numeric field (an
-    /// index seek), or a substring `wildcard` on an analyzed text field (looser but
-    /// sound: equality ⊆ contains). Non-UTF-8 values are confirm-only.
-    /// Returns `false` if the anchor could NOT be fully expressed (caller must then
-    /// drop the whole group rather than AND a partial conjunct).
-    fn os_equals(&self, eq: &EqAnchor, out: &mut Vec<serde_json::Value>) -> bool {
+    /// A whole-value equality anchor can use a term query on an exact field.
+    /// An analyzed field cannot represent the original value as a single term.
+    fn os_equals(
+        &self,
+        eq: &EqAnchor,
+        out: &mut Vec<serde_json::Value>,
+        conservative: bool,
+    ) -> bool {
         let Ok(s) = std::str::from_utf8(&eq.value) else {
             return false;
         };
-        let fields = self.real_fields(&eq.field);
-        if fields.is_empty() {
-            return false; // resolves only to any_field → not probeable on OS
+        let fields = self.real_fields(&eq.field, conservative);
+        if fields.is_empty()
+            || fields.iter().any(|field| match self.mapping.kind(field) {
+                FieldKind::Text => true,
+                FieldKind::Numeric => conservative,
+                FieldKind::Keyword => false,
+            })
+        {
+            return false;
         }
-        for f in fields {
-            match self.mapping.kind(&f) {
-                FieldKind::Text => match os_wildcard_pattern(&eq.value) {
-                    Some(pat) => out.push(os_wildcard(&f, &pat)),
-                    None => return false,
-                },
-                _ => out.push(os_term(&f, serde_json::Value::String(s.to_string()))),
-            }
-        }
+        out.extend(
+            fields
+                .into_iter()
+                .map(|field| os_term(&field, serde_json::Value::String(s.to_string()))),
+        );
         true
     }
 
@@ -841,7 +861,7 @@ impl OpenSearchEmitter {
         let Some(n) = cmpval_number(&r.value) else {
             return false;
         };
-        let fields = self.real_fields(&r.field);
+        let fields = self.real_fields(&r.field, false);
         if fields.is_empty()
             || !fields
                 .iter()
@@ -863,13 +883,36 @@ impl OpenSearchEmitter {
     }
 
     /// One combined query for several rules (`bool.should` of their queries);
-    /// `None` if none could be narrowed.
+    /// `None` for an empty ruleset or if any rule cannot be narrowed.
     pub fn query_union<'a>(
         &self,
         irs: impl IntoIterator<Item = &'a RulePrefilterIr>,
     ) -> Option<serde_json::Value> {
-        let parts: Vec<serde_json::Value> =
-            irs.into_iter().filter_map(|ir| self.query(ir)).collect();
+        self.query_union_impl(irs, false)
+    }
+
+    /// A conservative prefilter for scanning `_source` using root-queryable keyword fields.
+    pub fn source_query(&self, ir: &RulePrefilterIr) -> Option<serde_json::Value> {
+        self.query_impl(ir, true)
+    }
+
+    /// Combine source prefilters, or return `None` when a rule needs a full scan.
+    pub fn source_query_union<'a>(
+        &self,
+        irs: impl IntoIterator<Item = &'a RulePrefilterIr>,
+    ) -> Option<serde_json::Value> {
+        self.query_union_impl(irs, true)
+    }
+
+    fn query_union_impl<'a>(
+        &self,
+        irs: impl IntoIterator<Item = &'a RulePrefilterIr>,
+        conservative: bool,
+    ) -> Option<serde_json::Value> {
+        let parts = irs
+            .into_iter()
+            .map(|ir| self.query_impl(ir, conservative))
+            .collect::<Option<Vec<_>>>()?;
         if parts.is_empty() {
             None
         } else {
@@ -877,13 +920,22 @@ impl OpenSearchEmitter {
         }
     }
 
-    fn real_fields(&self, sel: &Selector) -> Vec<String> {
-        self.mapping
-            .resolve(sel)
+    fn real_fields(&self, sel: &Selector, conservative: bool) -> Vec<String> {
+        // Explicit array paths can select children indexed as nested documents.
+        if conservative && matches!(sel, Selector::Path(path) if path.contains('[')) {
+            return Vec::new();
+        }
+        let resolved = self.mapping.resolve(sel);
+        // OpenSearch has no catch-all probe. Omitting only that alternative
+        // would exclude documents that match exclusively through it.
+        if resolved
             .fields
-            .into_iter()
-            .filter(|f| *f != self.mapping.any_field)
-            .collect()
+            .iter()
+            .any(|field| field == &self.mapping.any_field)
+        {
+            return Vec::new();
+        }
+        resolved.fields
     }
 }
 
@@ -1177,6 +1229,11 @@ impl RuleSet {
                 prune = false;
                 continue;
             }
+            // Removing any event also removes an ingest sequence tick. When a
+            // rule uses that clock, replay the original sequence across all keys.
+            if rule.ts.is_none() {
+                prune = false;
+            }
             match (rule.prefilter_ir(), rule.key.is_empty()) {
                 (Some(ir), false) => rules.push(CorrelationRuleIr {
                     ir,
@@ -1204,6 +1261,9 @@ impl RuleSet {
         rule.condition.collect_count_lower_bounds(&mut lbs);
         let mut out = Vec::new();
         for (flag, within, min_count) in lbs {
+            if min_count == 0 {
+                continue; // The key may satisfy the bound without any producer.
+            }
             let producers: Vec<&Rule> = self
                 .rules()
                 .iter()
@@ -1228,10 +1288,17 @@ impl RuleSet {
                 }
             }
             if all_anchorable {
+                // Stores count producer documents, while the engine counts writes.
+                // An event can fire several producers, including repeated set actions.
+                let max_writes = producers
+                    .iter()
+                    .flat_map(|rule| &rule.state)
+                    .filter(|op| matches!(op, StateOp::Set(f) if f == &flag))
+                    .count() as u64;
                 out.push(WindowCount {
                     producers: irs,
                     within,
-                    min_count,
+                    min_count: min_count.div_ceil(max_writes),
                 });
             }
         }
@@ -1241,8 +1308,10 @@ impl RuleSet {
     /// Correlation pushdown driver: when the ruleset is prunable, ask the backend for
     /// candidate keys (preferring the tighter window-count candidacy when the backend
     /// supports it) and replay only those keys' events; otherwise stream them all.
+    /// Window counts require empty flag history, and filtering keys requires
+    /// independent per-key state and usable timestamps on the replayed events.
     /// Either way the verdict is decided by the unchanged
-    /// [`scan_stream`](Self::scan_stream) → `scan_stateful`, so a pushdown run and a
+    /// [`try_scan_stream`](Self::try_scan_stream) → `scan_stateful`, so a pushdown run and a
     /// full in-process stream emit identical detections.
     ///
     /// `Err` if the backend can't fetch the events completely (a `stream` failure):
@@ -1255,20 +1324,65 @@ impl RuleSet {
         store: &mut dyn StateStore,
     ) -> Result<Vec<Detection>, String> {
         let ir = self.correlation_ir();
+        let mut selectors = Vec::new();
+        for selector in self.rules().iter().filter_map(|rule| rule.ts.as_ref()) {
+            if !selectors.contains(&selector) {
+                selectors.push(selector);
+            }
+        }
         // Prefer windowed candidacy, else key-presence. `None` from either (a runtime
         // store error) → stream the full set: degrade to "scan more", never "miss".
-        let keys = if ir.prune && backend.prunable(&ir) {
-            backend
-                .candidate_keys_windowed(&ir)
-                .or_else(|| backend.candidate_keys(&ir))
+        let keys = if ir.prune && store.supports_key_candidacy() && backend.prunable(&ir) {
+            let presence = backend.candidate_keys(&ir);
+            if store.starts_without_flag_history() && backend.window_clock_matches(&selectors) {
+                self.retain_state_writers(&ir, backend.candidate_keys_windowed(&ir), presence)
+            } else {
+                presence
+            }
         } else {
             None
         };
-        let mut stream = match &keys {
-            Some(k) => backend.stream(Some(k))?,
-            None => backend.stream(None)?,
+        if let Some(keys) = &keys {
+            let mut stream = backend.stream(Some(keys))?;
+            if stream.has_explicit_timestamps(&selectors) {
+                return self.try_scan_stream(&mut stream, store);
+            }
+        }
+        self.try_scan_stream(&mut backend.stream(None)?, store)
+    }
+
+    fn retain_state_writers(
+        &self,
+        ir: &CorrelationIr,
+        windowed: Option<CandidateKeys>,
+        presence: Option<CandidateKeys>,
+    ) -> Option<CandidateKeys> {
+        let Some(mut windowed) = windowed else {
+            return presence;
         };
-        Ok(self.scan_stream(&mut stream, store))
+        let presence = presence?;
+        if presence.per_rule.len() != ir.rules.len() || windowed.per_rule.len() != ir.rules.len() {
+            return Some(presence);
+        }
+        // A writer can affect future batches even when no current consumer's
+        // window qualifies. Keep both Set and Unset events from presence candidacy.
+        let writer_ids: BTreeSet<_> = self
+            .rules()
+            .iter()
+            .filter(|rule| !rule.state.is_empty())
+            .map(|rule| rule.id.as_str())
+            .collect();
+        for ((rule, key_set), present) in ir
+            .rules
+            .iter()
+            .zip(&mut windowed.per_rule)
+            .zip(presence.per_rule)
+        {
+            if writer_ids.contains(rule.ir.rule_id.as_str()) {
+                *key_set = present;
+            }
+        }
+        Some(windowed)
     }
 }
 
@@ -1281,6 +1395,7 @@ impl RuleSet {
 pub struct WindowCount {
     pub producers: Vec<RulePrefilterIr>,
     pub within: Option<u64>,
+    /// Necessary number of producer documents, accounting for multiple writes per document.
     pub min_count: u64,
 }
 
@@ -1297,9 +1412,8 @@ pub struct CorrelationRuleIr {
 }
 
 /// Correlation candidacy IR for a whole ruleset (see [`RuleSet::correlation_ir`]).
-/// `prune` is true only when EVERY rule is correlated AND every correlated rule is
-/// pushable (anchor atoms + a non-empty key); otherwise the driver streams all events
-/// (recall-safe fallback).
+/// `prune` is true only when every rule is correlated, pushable, and declares an
+/// explicit timestamp selector. Otherwise the driver streams all events.
 #[derive(Debug, Clone)]
 pub struct CorrelationIr {
     pub rules: Vec<CorrelationRuleIr>,
@@ -1341,6 +1455,11 @@ pub trait CorrelationBackend {
     fn candidate_keys_windowed(&self, _ir: &CorrelationIr) -> Option<CandidateKeys> {
         None
     }
+    /// Whether window candidacy uses the same usable numeric timestamps as the
+    /// compiled rules. Backends may prove this before dropping any events.
+    fn window_clock_matches(&self, _selectors: &[&Selector]) -> bool {
+        false
+    }
     /// Per-key TOTAL producer-match count for a window, across THIS backend's sources
     /// (the raw count, NOT thresholded). Used by [`CompositeCorrelationBackend`] to
     /// MERGE counts across stores before applying the threshold: a producer split
@@ -1367,6 +1486,9 @@ impl CorrelationBackend for Box<dyn CorrelationBackend> {
     }
     fn candidate_keys_windowed(&self, ir: &CorrelationIr) -> Option<CandidateKeys> {
         (**self).candidate_keys_windowed(ir)
+    }
+    fn window_clock_matches(&self, selectors: &[&Selector]) -> bool {
+        (**self).window_clock_matches(selectors)
     }
     fn window_counts(&self, w: &WindowCount) -> Option<std::collections::BTreeMap<String, u64>> {
         (**self).window_counts(w)
@@ -1505,6 +1627,17 @@ impl CorrelationBackend for MemoryEventStore {
         )
     }
 
+    fn window_clock_matches(&self, selectors: &[&Selector]) -> bool {
+        selectors.iter().all(|selector| *selector == &self.ts)
+            && self.events.iter().all(|doc| {
+                doc.nodes
+                    .iter()
+                    .find(|node| self.ts.matches(node))
+                    .and_then(|node| value_u64(&node.value))
+                    .is_some()
+            })
+    }
+
     fn stream(&self, keys: Option<&CandidateKeys>) -> Result<Box<dyn EventStream>, String> {
         let selected: Vec<Document> = match keys {
             None => self.events.clone(),
@@ -1593,6 +1726,9 @@ impl CorrelationBackend for MultiSourceEventStore {
     fn candidate_keys_windowed(&self, ir: &CorrelationIr) -> Option<CandidateKeys> {
         self.inner.candidate_keys_windowed(ir)
     }
+    fn window_clock_matches(&self, selectors: &[&Selector]) -> bool {
+        self.inner.window_clock_matches(selectors)
+    }
     fn stream(&self, keys: Option<&CandidateKeys>) -> Result<Box<dyn EventStream>, String> {
         self.inner.stream(keys)
     }
@@ -1643,6 +1779,12 @@ impl CorrelationBackend for CompositeCorrelationBackend {
             }
         }
         Some(CandidateKeys { per_rule })
+    }
+
+    fn window_clock_matches(&self, selectors: &[&Selector]) -> bool {
+        self.children
+            .iter()
+            .all(|child| child.window_clock_matches(selectors))
     }
 
     fn candidate_keys_windowed(&self, ir: &CorrelationIr) -> Option<CandidateKeys> {
@@ -1709,20 +1851,20 @@ impl CorrelationBackend for CompositeCorrelationBackend {
 struct MergeStream {
     streams: Vec<Box<dyn EventStream>>,
     heads: Vec<Option<(u64, Document)>>,
+    primed: bool,
+    failure: Option<String>,
     ts: Selector,
 }
 
 impl MergeStream {
     fn new(streams: Vec<Box<dyn EventStream>>, ts: Selector) -> Self {
-        let mut m = MergeStream {
+        Self {
             heads: (0..streams.len()).map(|_| None).collect(),
             streams,
+            primed: false,
+            failure: None,
             ts,
-        };
-        for i in 0..m.streams.len() {
-            m.pull(i);
         }
-        m
     }
 
     fn ts_of(&self, doc: &Document) -> u64 {
@@ -1733,13 +1875,31 @@ impl MergeStream {
             .unwrap_or(0)
     }
 
-    fn pull(&mut self, i: usize) {
-        self.heads[i] = self.streams[i].next_event().map(|d| (self.ts_of(&d), d));
+    fn prime(&mut self, checked: bool) {
+        if !self.primed {
+            for i in 0..self.streams.len() {
+                self.pull(i, checked);
+            }
+            self.primed = true;
+        }
     }
-}
 
-impl EventStream for MergeStream {
-    fn next_event(&mut self) -> Option<Document> {
+    fn pull(&mut self, i: usize, checked: bool) {
+        let event = if checked {
+            match self.streams[i].try_next_event() {
+                Ok(event) => event,
+                Err(error) => {
+                    self.failure.get_or_insert(error);
+                    None
+                }
+            }
+        } else {
+            self.streams[i].next_event()
+        };
+        self.heads[i] = event.map(|doc| (self.ts_of(&doc), doc));
+    }
+
+    fn next_merged(&mut self, checked: bool) -> Option<Document> {
         // Pick the child whose head has the smallest ts (stable: lowest index wins
         // ties, matching a stable sort of the concatenation).
         let mut best: Option<usize> = None;
@@ -1752,8 +1912,31 @@ impl EventStream for MergeStream {
         }
         let i = best?;
         let (_, doc) = self.heads[i].take().unwrap();
-        self.pull(i);
+        self.pull(i, checked);
         Some(doc)
+    }
+}
+
+impl EventStream for MergeStream {
+    fn next_event(&mut self) -> Option<Document> {
+        self.prime(false);
+        self.next_merged(false)
+    }
+
+    fn try_next_event(&mut self) -> Result<Option<Document>, String> {
+        self.prime(true);
+        if let Some(error) = &self.failure {
+            return Err(error.clone());
+        }
+        Ok(self.next_merged(true))
+    }
+
+    fn has_explicit_timestamps(&self, selectors: &[&Selector]) -> bool {
+        !self.primed
+            && self
+                .streams
+                .iter()
+                .all(|s| s.has_explicit_timestamps(selectors))
     }
 }
 
@@ -1809,7 +1992,7 @@ pub(crate) fn safe_corr_path(p: &str) -> bool {
 /// and `1.0` both render `"1"` (matching the engine's `value_key_string`, which uses
 /// Rust's float Display). Without this, a join key stored as int in one source and
 /// float in another would partition into different keys and never correlate.
-fn json_scalar_string(v: &serde_json::Value) -> Option<String> {
+pub(crate) fn json_scalar_string(v: &serde_json::Value) -> Option<String> {
     match v {
         serde_json::Value::String(s) => Some(s.clone()),
         serde_json::Value::Number(n) => Some(

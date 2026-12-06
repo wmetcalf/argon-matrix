@@ -111,3 +111,22 @@ fn capture_cycle_rejected() {
         "expected a cycle error, got: {err}"
     );
 }
+
+#[test]
+fn fancy_captures_keep_lossy_text_for_downstream_predicates() {
+    let rules = parse_ruleset(
+        r#"[{"id":"label","name":"n","category":"c","severity":10,
+            "strings":{
+                "label":{"buffer":"data","re":"(?<label>.+)","engine":"fancy"},
+                "part":{"path":"cap:label","re":"(?<part>.+)"},
+                "text":{"buffer":"cap:part","content":"caf�"}
+            },
+            "condition":"text"}]"#,
+    )
+    .unwrap();
+    assert!(rules[0].prefilter_ir().is_none());
+    let engine = RuleSet::compile(rules).unwrap();
+    let mut doc = Document::default();
+    doc.push_bytes_buffer("data", b"caf\xc3".to_vec());
+    assert_eq!(engine.scan(&doc).len(), 1);
+}

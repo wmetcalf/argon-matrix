@@ -88,6 +88,13 @@ export async function loadEngine(wasmBytes, { log = console.error } = {}) {
   }
   const free = (a) => a.len && ex.argon_matrix_dealloc(a.ptr, a.len);
 
+  function readDetections(ptr, operation) {
+    if (!ptr) throw new Error(operation + " failed");
+    const json = readCString(ptr);
+    ex.argon_matrix_string_free(ptr);
+    return { detections: JSON.parse(json) };
+  }
+
   return {
     version: () => (ex.argon_matrix_version ? readCString(ex.argon_matrix_version()) : "n/a"),
 
@@ -109,26 +116,27 @@ export async function loadEngine(wasmBytes, { log = console.error } = {}) {
       return handle;
     },
 
-    /** Scan raw bytes as a single-buffer document. Returns { detections, ... }. */
+    /** Scan raw bytes as a single-buffer document. Returns { detections } or throws on failure. */
     scanBytes(handle, name, bytes) {
       const n = writeCString(name || "");
       const d = writeBytes(bytes);
       const resPtr = ex.argon_matrix_scan_bytes(handle, n.ptr, d.ptr, d.len);
-      const json = readCString(resPtr);
       free(n);
       free(d);
-      if (resPtr) ex.argon_matrix_string_free(resPtr);
-      return { detections: JSON.parse(json || "[]") };
+      return readDetections(resPtr, "argon_matrix_scan_bytes");
     },
 
-    /** Scan a JSON document string. Returns { detections, ... }. */
+    /** Scan a JSON document string. Returns { detections } or throws on failure. */
     scanJson(handle, docJson) {
-      const doc = writeCString(docJson);
+      const text = String(docJson);
+      // A literal NUL would truncate the document at the C ABI boundary.
+      if (text.includes("\0")) {
+        throw new Error("argon_matrix_scan_json failed: JSON contains a NUL character");
+      }
+      const doc = writeCString(text);
       const resPtr = ex.argon_matrix_scan_json(handle, doc.ptr);
-      const json = readCString(resPtr);
       free(doc);
-      if (resPtr) ex.argon_matrix_string_free(resPtr);
-      return { detections: JSON.parse(json || "[]") };
+      return readDetections(resPtr, "argon_matrix_scan_json");
     },
 
     /** Perceptual-hash RGBA8 pixels (canvas ImageData.data) -> phash hex string, for

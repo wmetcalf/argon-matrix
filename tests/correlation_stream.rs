@@ -119,3 +119,30 @@ fn empty_stream_is_fine() {
     let mut store = MemoryState::new();
     assert!(engine.scan_stream(&mut batch, &mut store).is_empty());
 }
+
+#[test]
+fn checked_scan_propagates_an_error_through_a_boxed_cursor() {
+    struct FailedCursor(bool);
+
+    impl EventStream for FailedCursor {
+        fn next_event(&mut self) -> Option<Document> {
+            self.try_next_event().ok().flatten()
+        }
+
+        fn try_next_event(&mut self) -> Result<Option<Document>, String> {
+            if std::mem::replace(&mut self.0, false) {
+                Ok(Some(ev(fail("bob", 100))))
+            } else {
+                Err("cursor read failed".to_string())
+            }
+        }
+    }
+
+    let mut stream: Box<dyn EventStream> = Box::new(FailedCursor(true));
+    assert_eq!(
+        rs(BRUTE)
+            .try_scan_stream(&mut stream, &mut MemoryState::new())
+            .unwrap_err(),
+        "cursor read failed"
+    );
+}

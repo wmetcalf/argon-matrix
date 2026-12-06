@@ -40,6 +40,9 @@ const out = eng.scanBytes(rs, "download.bin", u8);// { detections: [...] }
 eng.freeRuleset(rs);
 ```
 
+`scanBytes` and `scanJson` throw on scan failure, including malformed JSON passed
+to `scanJson`. A successful scan with no detections returns `{ detections: [] }`.
+
 ## Build
 
 Build `argon_matrix.wasm` from source with a [WASI SDK](https://github.com/WebAssembly/wasi-sdk/releases):

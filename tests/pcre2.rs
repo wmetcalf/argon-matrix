@@ -37,6 +37,18 @@ fn pcre2_match_limit_is_fail_safe() {
         rs2.scan(&doc).is_empty(),
         "a tiny match_limit must fail safe to no-match"
     );
+
+    // Fallible iteration must also stop on an engine error and record it.
+    for condition in ["p", "#p >= 1", "p at 0"] {
+        let with_capture = r.replace("foo(?=bar)", "(?P<word>foo)(?=bar)").replace(
+            r#""condition":"p""#,
+            &format!(r#""condition":"{condition}""#),
+        );
+        let limited = RuleSet::from_json_with(&with_capture, &cfg).unwrap();
+        let (detections, diagnostics) = limited.scan_with_diagnostics(&doc);
+        assert!(detections.is_empty(), "{condition}");
+        assert!(diagnostics.regex_errors > 0, "{condition}");
+    }
 }
 
 #[test]
@@ -82,4 +94,16 @@ fn forced_pcre2_backreference() {
     assert!(rs
         .scan(&Document::from_bytes("f", b"ab-cd".to_vec()))
         .is_empty());
+}
+
+#[test]
+fn extended_pcre2_preserves_space_in_character_classes() {
+    let r = r#"[{"id":"class","name":"n","category":"c","severity":10,
+        "strings":{"p":{"buffer":"*","re":"(?x)[a ]tag","engine":"pcre2"}},
+        "condition":"p"}]"#;
+    let rs = RuleSet::compile(parse_ruleset(r).unwrap()).unwrap();
+    assert_eq!(
+        rs.scan(&Document::from_bytes("f", b" tag".to_vec())).len(),
+        1
+    );
 }

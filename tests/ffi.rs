@@ -17,8 +17,8 @@ fn cstr(s: &str) -> CString {
 
 unsafe fn take_json(p: *mut c_char) -> String {
     assert!(!p.is_null(), "expected a non-null detections string");
-    let s = CStr::from_ptr(p).to_str().unwrap().to_string();
-    argon_matrix_string_free(p);
+    let s = unsafe { CStr::from_ptr(p) }.to_str().unwrap().to_string();
+    unsafe { argon_matrix_string_free(p) };
     s
 }
 
@@ -32,7 +32,7 @@ const RULES: &str = r#"[{
 fn compile_scan_bytes_roundtrip() {
     let rules = cstr(RULES);
     let mut err: *mut c_char = ptr::null_mut();
-    let h = argon_matrix_compile(rules.as_ptr(), &mut err);
+    let h = unsafe { argon_matrix_compile(rules.as_ptr(), &mut err) };
     assert!(!h.is_null());
     assert!(err.is_null());
 
@@ -60,7 +60,7 @@ fn compile_scan_bytes_roundtrip() {
     };
     assert_eq!(json2, "[]");
 
-    argon_matrix_ruleset_free(h);
+    unsafe { argon_matrix_ruleset_free(h) };
 }
 
 #[test]
@@ -70,25 +70,25 @@ fn scan_json_document() {
             "strings":{"m":{"buffer":"ocr","content":"verify"}},"condition":"m"}]"#,
     );
     let mut err: *mut c_char = ptr::null_mut();
-    let h = argon_matrix_compile(rules.as_ptr(), &mut err);
+    let h = unsafe { argon_matrix_compile(rules.as_ptr(), &mut err) };
     assert!(!h.is_null());
 
     let doc = cstr(r#"{"pages":[{"ocr":"please verify now"}]}"#);
     let json = unsafe { take_json(argon_matrix_scan_json(h, doc.as_ptr())) };
     assert!(json.contains("\"rule_id\":\"j\""), "got: {json}");
-    argon_matrix_ruleset_free(h);
+    unsafe { argon_matrix_ruleset_free(h) };
 }
 
 #[test]
 fn invalid_rules_sets_error() {
     let bad = cstr(r#"[{"id":"oops","condition":"missing"}]"#); // unknown predicate
     let mut err: *mut c_char = ptr::null_mut();
-    let h = argon_matrix_compile(bad.as_ptr(), &mut err);
+    let h = unsafe { argon_matrix_compile(bad.as_ptr(), &mut err) };
     assert!(h.is_null(), "bad rules must not produce a handle");
     assert!(!err.is_null(), "an error string should be set");
     let msg = unsafe { CStr::from_ptr(err).to_str().unwrap().to_string() };
     assert!(!msg.is_empty());
-    argon_matrix_string_free(err);
+    unsafe { argon_matrix_string_free(err) };
 }
 
 #[test]
@@ -107,7 +107,7 @@ fn stateful_scan_across_events() {
         ]"#,
     );
     let mut err: *mut c_char = ptr::null_mut();
-    let h = argon_matrix_compile(rules.as_ptr(), &mut err);
+    let h = unsafe { argon_matrix_compile(rules.as_ptr(), &mut err) };
     assert!(!h.is_null());
     let state = argon_matrix_state_new(-1, -1); // unbounded
 
@@ -131,27 +131,46 @@ fn stateful_scan_across_events() {
     assert!(exp.contains("correlation:"), "explain output: {exp}");
     assert!(exp.contains("isset(c2_seen)"), "explain output: {exp}");
 
-    argon_matrix_state_free(state);
-    argon_matrix_ruleset_free(h);
+    unsafe { argon_matrix_state_free(state) };
+    unsafe { argon_matrix_ruleset_free(h) };
     // free fns tolerate null.
-    argon_matrix_state_free(ptr::null_mut());
+    unsafe { argon_matrix_state_free(ptr::null_mut()) };
 }
 
 #[test]
 fn null_pointers_are_safe() {
     // null rules -> null handle + error string.
     let mut err: *mut c_char = ptr::null_mut();
-    let h = argon_matrix_compile(ptr::null(), &mut err);
+    let h = unsafe { argon_matrix_compile(ptr::null(), &mut err) };
     assert!(h.is_null());
     assert!(!err.is_null());
-    argon_matrix_string_free(err);
+    unsafe { argon_matrix_string_free(err) };
 
     // scanning with a null handle returns null, no crash.
-    assert!(argon_matrix_scan_json(ptr::null(), cstr("{}").as_ptr()).is_null());
+    assert!(unsafe { argon_matrix_scan_json(ptr::null(), cstr("{}").as_ptr()) }.is_null());
     let data = b"x";
-    assert!(argon_matrix_scan_bytes(ptr::null(), ptr::null(), data.as_ptr(), data.len()).is_null());
+    assert!(unsafe {
+        argon_matrix_scan_bytes(ptr::null(), ptr::null(), data.as_ptr(), data.len())
+    }
+    .is_null());
 
     // free fns tolerate null.
-    argon_matrix_string_free(ptr::null_mut());
-    argon_matrix_ruleset_free(ptr::null_mut());
+    unsafe { argon_matrix_string_free(ptr::null_mut()) };
+    unsafe { argon_matrix_ruleset_free(ptr::null_mut()) };
+}
+
+#[test]
+fn scan_bytes_distinguishes_missing_and_empty_buffers() {
+    let rules = cstr(RULES);
+    let handle = unsafe { argon_matrix_compile(rules.as_ptr(), ptr::null_mut()) };
+    assert!(!handle.is_null());
+
+    // The ABI treats these as a missing buffer and an empty document, respectively.
+    let missing = unsafe { argon_matrix_scan_bytes(handle, ptr::null(), ptr::null(), 1) };
+    let empty = unsafe { take_json(argon_matrix_scan_bytes(handle, ptr::null(), ptr::null(), 0)) };
+    unsafe { argon_matrix_string_free(missing) };
+    unsafe { argon_matrix_ruleset_free(handle) };
+
+    assert!(missing.is_null());
+    assert_eq!(empty, "[]");
 }

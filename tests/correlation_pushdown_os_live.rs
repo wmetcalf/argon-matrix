@@ -9,7 +9,7 @@
 #![cfg(feature = "os-live")]
 
 use argon_matrix::{
-    parse_ruleset, CorrelationBackend, Detection, FieldMapping, MemoryState,
+    parse_ruleset, CorrelationBackend, Detection, FieldKind, FieldMapping, MemoryState,
     OpenSearchCorrelationBackend, RuleSet,
 };
 
@@ -81,7 +81,9 @@ fn opensearch_cross_collection_pushdown_equivalent() {
 
     let mapping = FieldMapping::identity("doc_text")
         .map_name("yara", ["yara"])
-        .map_name("api", ["api"]);
+        .map_name("api", ["api"])
+        .set_kind("api", FieldKind::Keyword)
+        .set_kind("yara", FieldKind::Keyword);
     let backend = OpenSearchCorrelationBackend::new(
         &base,
         &[("an_os", "info.id", "ts"), ("ca_os", "task_id", "ts")],
@@ -143,7 +145,9 @@ fn opensearch_array_join_key_fanout() {
 
     let mapping = FieldMapping::identity("doc_text")
         .map_name("yara", ["yara"])
-        .map_name("api", ["api"]);
+        .map_name("api", ["api"])
+        .set_kind("api", FieldKind::Keyword)
+        .set_kind("yara", FieldKind::Keyword);
     let backend = OpenSearchCorrelationBackend::new(
         &base,
         &[("an_osa", "info.id", "ts"), ("ca_osa", "task_ids", "ts")],
@@ -182,10 +186,8 @@ fn opensearch_array_join_key_fanout() {
     c.delete(format!("{base}/ca_osa")).send().ok();
 }
 
-// Window-count pushdown: `count(bad, 100) >= 3`. OS pushes the count lower bound as a
-// per-key `doc_count >= 3` filter on the composite agg (recall-complete vs the
-// windowed count); the engine confirms the actual window. alice (3 fails) trips; bob
-// (2) does not. Pruned must equal full-stream.
+// OpenSearch provides the matching keys; the engine confirms the count and
+// window over the replayed events. Pruned and full-stream detections agree.
 const COUNT_RULES: &str = r#"[
   {"id":"fail","name":"f","category":"c","severity":10,"silent":true,
    "strings":{"m":{"buffer":"event","content":"fail"}},
@@ -196,9 +198,9 @@ const COUNT_RULES: &str = r#"[
 ]"#;
 
 #[test]
-fn opensearch_window_count_pushdown() {
+fn opensearch_presence_pushdown_preserves_window_count() {
     let Ok(base) = std::env::var("ARGON_MATRIX_OS_TEST") else {
-        eprintln!("ARGON_MATRIX_OS_TEST unset — skipping opensearch window-count net");
+        eprintln!("ARGON_MATRIX_OS_TEST unset — skipping opensearch window-count parity");
         return;
     };
     recreate(
@@ -214,7 +216,9 @@ fn opensearch_window_count_pushdown() {
         ],
     );
 
-    let mapping = FieldMapping::identity("doc_text").map_name("event", ["event"]);
+    let mapping = FieldMapping::identity("doc_text")
+        .map_name("event", ["event"])
+        .set_kind("event", FieldKind::Keyword);
     let backend = OpenSearchCorrelationBackend::new(
         &base,
         &[("bf_os", "user", "ts")],
@@ -239,7 +243,10 @@ fn opensearch_window_count_pushdown() {
     let mut b: Vec<_> = pushed.iter().map(detkey).collect();
     a.sort();
     b.sort();
-    assert_eq!(a, b, "opensearch window-count pushdown changed the verdict");
+    assert_eq!(
+        a, b,
+        "opensearch presence pushdown changed the window-count verdict"
+    );
 
     let c = reqwest::blocking::Client::new();
     c.delete(format!("{base}/bf_os")).send().ok();

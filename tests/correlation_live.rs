@@ -82,7 +82,7 @@ fn pg_event_stream_orders_and_correlates() {
         .expect("event stream")
         .batch_size(2);
     let mut store = MemoryState::new();
-    let hits = engine.scan_stream(&mut stream, &mut store);
+    let hits = engine.try_scan_stream(&mut stream, &mut store).unwrap();
     assert!(
         hits.iter().any(|d| d.rule_id == "bf"),
         "PG ORDER BY ts must deliver bob's fails in order so the 3rd trips brute force: {:?}",
@@ -94,7 +94,7 @@ fn pg_event_stream_orders_and_correlates() {
     let mut s2 =
         PostgresEventStream::connect(&conn, "events_corr", "doc", "ts").expect("reconnect");
     let mut store2 = MemoryState::new();
-    let again = engine.scan_stream(&mut s2, &mut store2);
+    let again = engine.try_scan_stream(&mut s2, &mut store2).unwrap();
     assert!(
         again.iter().any(|d| d.rule_id == "bf"),
         "reusable after drop"
@@ -133,4 +133,37 @@ fn mongo_event_stream_orders_and_correlates() {
         "Mongo sort by ts must deliver bob's fails in order so the 3rd trips brute force: {:?}",
         hits.iter().map(|d| &d.rule_id).collect::<Vec<_>>()
     );
+}
+
+#[cfg(feature = "pg-live")]
+#[test]
+fn pg_cursor_failure_reaches_checked_scan() {
+    use argon_matrix::{EventStream, PostgresEventStream, Selector, Value};
+    use postgres::{Client, NoTls};
+
+    let Ok(conn) = std::env::var("ARGON_MATRIX_PG_TEST") else {
+        return;
+    };
+    let mut client = Client::connect(&conn, NoTls).unwrap();
+    let mut stream = PostgresEventStream::connect(
+        &conn,
+        "(SELECT ts, jsonb_build_object('backend_pid', pg_backend_pid()) AS doc FROM generate_series(1, 2) AS ts) AS fixture",
+        "doc",
+        "ts",
+    )
+    .unwrap()
+    .batch_size(1);
+    let event = stream.try_next_event().unwrap().unwrap();
+    let selected = event.select(&Selector::Name("backend_pid".into()));
+    let Value::Int(pid) = &selected[0].value else {
+        panic!("expected numeric backend ID");
+    };
+    let pid = i32::try_from(*pid).unwrap();
+    let stopped: bool = client
+        .query_one("SELECT pg_terminate_backend($1, 5000)", &[&pid])
+        .unwrap()
+        .get(0);
+    assert!(stopped);
+    let mut state = MemoryState::new();
+    assert!(rules().try_scan_stream(&mut stream, &mut state).is_err());
 }

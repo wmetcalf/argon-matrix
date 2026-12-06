@@ -38,6 +38,17 @@ pub trait StateStore {
         0
     }
 
+    /// Whether activity for one key can be omitted without changing another key's state.
+    fn supports_key_candidacy(&self) -> bool {
+        false
+    }
+
+    /// Whether the replay starts with no retained flag writes. Window-count
+    /// candidacy can only establish a lower bound using events from this replay.
+    fn starts_without_flag_history(&self) -> bool {
+        false
+    }
+
     /// Whether `flag` is set for `key` (≥ 1 in-window occurrence). Default = `count
     /// >= 1`; backends need only implement [`count`](Self::count).
     fn isset(&self, key: &str, flag: &str, within: Option<u64>, now: u64) -> bool {
@@ -170,6 +181,14 @@ impl StateStore for MemoryState {
     fn peek_seq(&self) -> u64 {
         self.seq
     }
+
+    fn supports_key_candidacy(&self) -> bool {
+        self.max_keys.is_none()
+    }
+
+    fn starts_without_flag_history(&self) -> bool {
+        self.flags.is_empty()
+    }
 }
 
 /// Lets a boxed store be used where a `&mut dyn StateStore` is expected.
@@ -188,5 +207,11 @@ impl StateStore for Box<dyn StateStore> {
     }
     fn peek_seq(&self) -> u64 {
         (**self).peek_seq()
+    }
+    fn supports_key_candidacy(&self) -> bool {
+        (**self).supports_key_candidacy()
+    }
+    fn starts_without_flag_history(&self) -> bool {
+        (**self).starts_without_flag_history()
     }
 }
