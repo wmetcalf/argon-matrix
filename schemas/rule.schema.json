@@ -1,0 +1,349 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/wmetcalf/argon-matrix/schemas/rule.schema.json",
+  "title": "argon-matrix ruleset",
+  "description": "An argon-matrix ruleset: either a bare array of rules, or an object wrapper { \"$schema\", \"rules\" }. See src/dsl.rs.",
+  "oneOf": [
+    { "type": "array", "items": { "$ref": "#/$defs/rule" } },
+    {
+      "type": "object",
+      "required": ["rules"],
+      "properties": {
+        "$schema": { "type": "string" },
+        "rules": { "type": "array", "items": { "$ref": "#/$defs/rule" } }
+      },
+      "additionalProperties": false
+    }
+  ],
+  "$defs": {
+    "rule": {
+      "type": "object",
+      "required": ["id", "strings", "condition"],
+      "properties": {
+        "id": { "type": "string", "description": "Stable namespaced id, e.g. phish:branded_cred." },
+        "name": { "type": "string" },
+        "category": { "type": "string" },
+        "severity": { "type": "integer", "minimum": 0, "maximum": 255 },
+        "confidence": { "type": "number", "minimum": 0, "maximum": 1 },
+        "strings": {
+          "type": "object",
+          "minProperties": 1,
+          "description": "Named predicates keyed by the name used in `condition`.",
+          "additionalProperties": { "$ref": "#/$defs/predicate" }
+        },
+        "condition": {
+          "type": "string",
+          "description": "Boolean expression over predicate / same-group names (and/or/not, parens), plus 'N of (...)', occurrence counts '#name <op> N', match offsets '@name[i] <op> N', match lengths '!name[i] <op> N', 'name at N', 'name in (lo..hi)' (op: > >= < <= == !=), correlation state 'isset(flag)' / 'isset(flag, within)', and windowed counts 'count(flag) <op> N' / 'count(flag, within) <op> N' (resolved against the StateStore in a stateful scan)."
+        },
+        "iterate": {
+          "type": "string",
+          "description": "Predicate name; emit one Detection per matched node of it."
+        },
+        "same": { "type": "array", "items": { "$ref": "#/$defs/same" } },
+        "scope": { "$ref": "#/$defs/scope" },
+        "key": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/keySelector" },
+          "description": "Correlation key: a tuple of selectors whose extracted values partition the state store (so set/isset are scoped to one key). Generic — the engine has no idea what the value means. Used by a stateful scan."
+        },
+        "ts": { "$ref": "#/$defs/keySelector" },
+        "state": { "$ref": "#/$defs/state" },
+        "enrich": { "$ref": "#/$defs/enrich" },
+        "extract": {
+          "type": "object",
+          "additionalProperties": { "type": "string" },
+          "description": "Named integer extractions (byte_extract/byte_math): name -> int-expr, evaluated per buffer and bound as a Var in the condition."
+        },
+        "meta": {
+          "type": "object",
+          "additionalProperties": { "type": ["string", "integer", "boolean"] },
+          "description": "Analyst metadata (description/author/references/MITRE...), carried onto each Detection."
+        },
+        "silent": {
+          "type": "boolean",
+          "description": "Silent state-setter: the rule maintains correlation state and is referenceable, but never raises a Detection itself. Default false."
+        }
+      },
+      "additionalProperties": false
+    },
+    "enrich": {
+      "type": "object",
+      "required": ["when", "tool", "input", "as"],
+      "description": "Content-gated detection-as-code (the performance gate). When predicate `when` fires, the host runs `tool` on the `input` buffer and feeds its output back under buffer `as`, which later predicates match. The matcher never executes the tool: scan emits an EnrichmentRequest the host fulfils (in-process for trusted tools, a blastbox job for untrusted ones) and re-scans.",
+      "properties": {
+        "when": { "type": "string", "description": "Gate predicate name (a key in `strings`)." },
+        "tool": { "type": "string", "description": "Opaque tool id the host's Enricher resolves to an executor." },
+        "input": { "$ref": "#/$defs/enrich_input" },
+        "as": { "type": "string", "description": "Buffer name the tool output is injected under." },
+        "contract": { "enum": ["bytes", "json"], "description": "How to ingest the tool output: `bytes` (one raw buffer) or `json` (parse stdout as JSON, flatten under the `as` namespace as a structured artifact)." },
+        "context": {
+          "type": "array",
+          "description": "Extra labeled inputs sent ALONGSIDE `input` in one call (e.g. a screenshot paired with the decoded URL), so a multimodal enricher judges all of them. Each is resolved like `input`.",
+          "items": {
+            "type": "object",
+            "required": ["label", "input"],
+            "properties": {
+              "label": { "type": "string", "description": "Human label for the part (annotates a text part; an image part ignores it)." },
+              "input": { "$ref": "#/$defs/enrich_input" }
+            },
+            "additionalProperties": false
+          }
+        },
+        "outputs": {
+          "type": "array",
+          "description": "Extra buffers projected from the tool's JSON envelope in the SAME callout, so one engine run (e.g. ClippyShot → screenshot + OCR + QR) yields several typed buffers instead of one run per buffer. Requires `contract` to be `json`. The primary `as` still injects the whole envelope.",
+          "items": {
+            "type": "object",
+            "required": ["as", "path"],
+            "properties": {
+              "as": { "type": "string", "description": "Buffer name to inject the selected sub-value under (must differ from the primary `as`)." },
+              "path": { "type": "string", "description": "Dotted/indexed path into the envelope (e.g. `qr_codes[0]`, `meta.url`)." },
+              "decode": { "enum": ["none", "base64"], "description": "Transform applied to a selected STRING before injection: `none` (default, inject as a structured buffer) or `base64` (decode into a raw BYTES buffer, e.g. a screenshot)." }
+            },
+            "additionalProperties": false
+          }
+        },
+        "tools": {
+          "type": "array",
+          "description": "Declarative tools a model-driven (agentic) enrichment may CALL. The model proposes a call; the host broker executes the bound `run.tool` LOCALLY and feeds the result back (propose ≠ execute). Pure data — the model never executes anything.",
+          "items": {
+            "type": "object",
+            "required": ["name", "run"],
+            "properties": {
+              "name": { "type": "string", "description": "Tool name the model calls." },
+              "description": { "type": "string", "description": "What the tool does (the model reads this to decide whether to call it)." },
+              "parameters": { "type": "object", "description": "JSON-Schema of the tool's parameters, sent to the model verbatim. Defaults to an empty object schema." },
+              "run": {
+                "type": "object",
+                "required": ["tool"],
+                "description": "Local binding: which enrich tool-id the broker runs when the model calls this tool, on what input.",
+                "properties": {
+                  "tool": { "type": "string", "description": "Enrich tool-id the broker dispatches to." },
+                  "input": { "$ref": "#/$defs/enrich_input" },
+                  "contract": { "enum": ["bytes", "json"], "description": "How the bound engine's output is rendered into the tool-result message. Defaults to `bytes`." }
+                },
+                "additionalProperties": false
+              }
+            },
+            "additionalProperties": false
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "enrich_input": {
+      "description": "What is fed to a tool. A STRING: a buffer name, an exact node path (`a.entries[3].body`), `*`/`any` (the raw primary artifact), `cap:<name>` (a regex capture produced by the `when` gate), or `self` (the single node the gate matched). An OBJECT `{\"buffer\": <name>, \"scope\": <record|list|parent|N>}`: the named buffer resolved WITHIN the gate node's scope (an adjacent/sibling value in the same record).",
+      "oneOf": [
+        { "type": "string" },
+        {
+          "type": "object",
+          "required": ["buffer"],
+          "properties": {
+            "buffer": { "type": "string" },
+            "scope": {
+              "description": "Resolve `buffer` relative to the gate node, walking up to this level.",
+              "oneOf": [
+                { "enum": ["record", "list", "parent"] },
+                { "type": "integer", "minimum": 0 }
+              ]
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "predicate": {
+      "type": "object",
+      "$comment": "Exactly one matcher must be set (content / re / exists / eq|ne|gt|ge|lt|le / in / hamming / chain / byte_test / isdataat / balanced / entropy); use at most one of buffer/path. Enforced by the compiler.",
+      "properties": {
+        "buffer": { "type": "string", "description": "Buffer name (depth-agnostic), or \"*\"/\"any\" for every buffer. Omit for the same catch-all. Quantification is the separate `quantify` field." },
+        "path": { "type": "string", "description": "Exact node path (alternative to buffer)." },
+        "content": { "type": "string" },
+        "nocase": { "type": "boolean" },
+        "fullword": { "type": "boolean", "description": "Match only when bounded by non-word bytes (YARA fullword). Applies to a literal `content` or a `re` regex (a post-match boundary check)." },
+        "wide": { "type": "boolean" },
+        "ascii": { "type": "boolean" },
+        "xor": { "$ref": "#/$defs/xor" },
+        "base64": { "type": "boolean", "description": "Search the needle's base64 encoding (3 alignments)." },
+        "base64wide": { "type": "boolean", "description": "Search the base64 of the wide (UTF-16LE) needle." },
+        "base64_alphabet": { "type": "string", "minLength": 64, "maxLength": 64, "description": "Custom 64-char base64 alphabet (YARA base64(\"...\")); implies base64." },
+        "re": { "type": "string" },
+        "hex": { "type": "string", "description": "YARA-style hex string, e.g. \"4D 5A ?? 90 [2-4] C3\"." },
+        "engine": { "enum": ["auto", "linear", "fancy", "pcre", "pcre2"] },
+        "jit_stack_size": { "type": "integer", "minimum": 0 },
+        "exists": { "type": "boolean" },
+        "eq": { "type": ["number", "string"] },
+        "ne": { "type": ["number", "string"] },
+        "gt": { "type": ["number", "string"] },
+        "ge": { "type": ["number", "string"] },
+        "lt": { "type": ["number", "string"] },
+        "le": { "type": ["number", "string"] },
+        "in": { "type": "array", "items": { "type": ["number", "string"] }, "description": "Set membership: value equals any list member (→ terms/$in/IN in store pushdown)." },
+        "hamming": { "type": "string", "description": "Reference perceptual hash (hex)." },
+        "max_distance": { "type": "integer", "minimum": 0 },
+        "binbits": { "type": "integer", "minimum": 1, "description": "Set for a non-square colorhash." },
+        "chain": { "type": "array", "items": { "$ref": "#/$defs/chainStep" } },
+        "byte_test": { "$ref": "#/$defs/byteTest" },
+        "isdataat": { "$ref": "#/$defs/isdataat" },
+        "balanced": { "$ref": "#/$defs/balanced" },
+        "entropy": { "$ref": "#/$defs/entropy" },
+        "quantify": {
+          "type": "string",
+          "pattern": "^(any|all|none|count>=[0-9]+)$",
+          "description": "any (default), all, none, or count>=N."
+        }
+      },
+      "additionalProperties": false
+    },
+    "balanced": {
+      "type": "object",
+      "required": ["open", "close", "match"],
+      "description": "Balanced-pair extraction; runs `match` over each span. `match` is a nestable predicate.",
+      "properties": {
+        "open": { "type": "string" },
+        "close": { "type": "string" },
+        "include_delims": { "type": "boolean" },
+        "max_depth": { "type": "integer", "minimum": 0 },
+        "max_spans": { "type": "integer", "minimum": 0 },
+        "max_span_len": { "type": "integer", "minimum": 0 },
+        "match": { "$ref": "#/$defs/predicate" }
+      },
+      "additionalProperties": false
+    },
+    "chainStep": {
+      "type": "object",
+      "$comment": "Each step is a literal `content` OR a `byte_jump` (exactly one).",
+      "properties": {
+        "content": { "type": "string" },
+        "nocase": { "type": "boolean" },
+        "offset": { "type": "integer", "minimum": 0 },
+        "depth": { "type": "integer", "minimum": 0 },
+        "distance": { "type": "integer" },
+        "within": { "type": "integer", "minimum": 0 },
+        "byte_jump": { "$ref": "#/$defs/byteJump" }
+      },
+      "additionalProperties": false
+    },
+    "byteJump": {
+      "type": "object",
+      "required": ["bytes"],
+      "properties": {
+        "bytes": { "type": "integer", "minimum": 1, "maximum": 8 },
+        "offset": { "type": "integer" },
+        "relative": { "type": "boolean" },
+        "endian": { "enum": ["big", "little", "be", "le"] },
+        "multiplier": { "type": "integer" },
+        "post_offset": { "type": "integer" },
+        "align": { "type": "integer", "minimum": 0 },
+        "from_beginning": { "type": "boolean" },
+        "from_end": { "type": "boolean" }
+      },
+      "additionalProperties": false
+    },
+    "byteTest": {
+      "type": "object",
+      "required": ["bytes", "op", "value"],
+      "properties": {
+        "bytes": { "type": "integer", "minimum": 1, "maximum": 8 },
+        "op": { "enum": ["<", "<=", ">", ">=", "=", "==", "!=", "&"] },
+        "value": { "type": ["integer", "string"], "description": "Decimal integer or 0x-hex string." },
+        "offset": { "type": "integer", "minimum": 0 },
+        "endian": { "enum": ["big", "little", "be", "le"] },
+        "bitmask": { "type": ["integer", "string"] },
+        "negate": { "type": "boolean" }
+      },
+      "additionalProperties": false
+    },
+    "isdataat": {
+      "oneOf": [
+        { "type": "integer", "minimum": 0 },
+        {
+          "type": "object",
+          "required": ["offset"],
+          "properties": {
+            "offset": { "type": "integer", "minimum": 0 },
+            "negate": { "type": "boolean" }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "entropy": {
+      "type": "object",
+      "description": "Shannon-entropy gate (bits/byte, 0–8); at least one of min/max (inclusive).",
+      "minProperties": 1,
+      "properties": {
+        "min": { "type": "number", "minimum": 0, "maximum": 8 },
+        "max": { "type": "number", "minimum": 0, "maximum": 8 }
+      },
+      "additionalProperties": false
+    },
+    "xor": {
+      "oneOf": [
+        { "type": "boolean" },
+        { "type": "integer", "minimum": 0, "maximum": 255 },
+        {
+          "type": "array",
+          "items": { "type": "integer", "minimum": 0, "maximum": 255 },
+          "minItems": 2,
+          "maxItems": 2
+        }
+      ]
+    },
+    "keySelector": {
+      "type": "object",
+      "description": "A selector for a correlation key part or a timestamp: an exact `path` (depth-proof) or a `buffer` (by name, depth-agnostic; \"*\"/\"any\" = catch-all).",
+      "properties": {
+        "path": { "type": "string" },
+        "buffer": { "type": "string" }
+      },
+      "additionalProperties": false
+    },
+    "state": {
+      "type": "object",
+      "description": "State writes applied when the rule fires: set/unset flags in the key-scoped store. Each accepts a single flag or a list.",
+      "properties": {
+        "set": { "oneOf": [ { "type": "string" }, { "type": "array", "items": { "type": "string" } } ] },
+        "unset": { "oneOf": [ { "type": "string" }, { "type": "array", "items": { "type": "string" } } ] }
+      },
+      "additionalProperties": false
+    },
+    "same": {
+      "type": "object",
+      "required": ["as", "container", "of"],
+      "properties": {
+        "as": { "type": "string", "description": "Virtual name referenced in `condition`." },
+        "container": { "type": "string", "description": "Array container name, e.g. \"entries\"." },
+        "of": { "type": "array", "items": { "type": "string" }, "minItems": 1 }
+      },
+      "additionalProperties": false
+    },
+    "scope": {
+      "description": "Structural localization. (Distinct from a chain step's byte-position `within`.) A string localizes the whole rule to one instance of a named container. An object localizes RELATIVE to a `from` match: anchor at it, walk UP to `back`, evaluate the rest within that subtree — the way to bind sibling records of one list.",
+      "oneOf": [
+        {
+          "type": "string",
+          "description": "Container path: fire iff some single instance of it satisfies the whole condition with predicates scoped under it."
+        },
+        {
+          "type": "object",
+          "required": ["from", "back"],
+          "properties": {
+            "from": { "type": "string", "description": "Predicate name to anchor on (each matched node is a candidate anchor)." },
+            "back": {
+              "description": "How far up to walk from the anchor to form the scope.",
+              "oneOf": [
+                { "enum": ["record", "list", "parent"], "description": "record = nearest enclosing array element; list = the array holding it (spans siblings); parent = one structural edge up." },
+                { "type": "integer", "minimum": 0, "description": "Exactly N structural edges up (0 = the anchor node itself)." }
+              ]
+            },
+            "forward": { "type": "integer", "minimum": 0, "description": "Optional max depth (edges) a node may sit below the resolved scope (the `depth` analog). Omit for unbounded. Set >= the anchor's own depth or the anchor is excluded." },
+            "on_missing": { "enum": ["no_match", "clamp"], "description": "When `back` can't reach the level: no_match (default, skip the anchor) or clamp (widen up to the root-most reachable level)." },
+            "distinct": { "type": "boolean", "description": "When true, the rest of the condition must hold in the scope EXCLUDING the anchor's own record (the matched sibling must be a DIFFERENT record); `from` is counted satisfied by the anchor. Default false." }
+          },
+          "additionalProperties": false
+        }
+      ]
+    }
+  }
+}

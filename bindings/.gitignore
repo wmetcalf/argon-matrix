@@ -1,0 +1,6 @@
+# Build artifacts from the per-language binding demos (see each README).
+build/
+*.class
+*.o
+argonmatrixdemo
+main.swift

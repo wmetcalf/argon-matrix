@@ -1,0 +1,20 @@
+[
+  {
+    "id": "cape:multi_behavior",
+    "name": "Multiple common CAPE behaviors co-occur",
+    "category": "behavior",
+    "severity": 60,
+    "confidence": 0.8,
+    "strings": {
+      "http":   { "buffer": "any", "content": "network_http" },
+      "rwx":    { "buffer": "any", "content": "injection_rwx" },
+      "antidbg":{ "buffer": "any", "content": "antidebug_setunhandledexceptionfilter" },
+      "cookies":{ "buffer": "any", "content": "infostealer_cookies" },
+      "kbd":    { "buffer": "any", "content": "queries_keyboard_layout" },
+      "suspend":{ "buffer": "any", "content": "creates_suspended_process" },
+      "rmem":   { "buffer": "any", "content": "reads_memory_remote_process" },
+      "cnc":    { "buffer": "any", "content": "network_cnc_https_generic" }
+    },
+    "condition": "2 of (http, rwx, antidbg, cookies, kbd, suspend, rmem, cnc)"
+  }
+]

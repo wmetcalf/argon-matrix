@@ -1,0 +1,13 @@
+/target
+Cargo.lock
+__pycache__/
+*.pyc
+
+# build/scratch artifacts (wheels, box runners)
+/dist/
+/.codex-security/
+# Local build artifacts for the browser and WASI examples
+*.wasm
+
+# local build venv (maturin develop) for integration runs
+.venv-integ/

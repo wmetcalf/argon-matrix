@@ -1,0 +1,28 @@
+[package]
+name = "argon-matrix-wasm"
+version = "0.0.1"
+edition = "2021"
+description = "wasm-bindgen bindings for the argon-matrix detection engine (browser/extension use)"
+license = "MIT"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+argon-matrix = { path = ".." }
+wasm-bindgen = "0.2"
+serde_json = "1"
+serde-wasm-bindgen = "0.6"
+# phash-from-pixels for the visual-phishing path: canvas ImageData (RGBA) comes in,
+# a rosetta-squint hex hash comes out — matched by the engine's `hamming` predicate.
+rosetta-squint-hash = "1"
+image = { version = "0.25", default-features = false }
+serde = "1.0.228"
+
+[profile.release]
+# Small + fast wasm: LTO and a single codegen unit; opt for speed (the engine is
+# the hot path), not size.
+lto = true
+codegen-units = 1
+opt-level = 3

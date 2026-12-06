@@ -1,0 +1,159 @@
+//! Fail-safe scan caps are configurable (ScanLimits) and VISIBLE
+//! (ScanDiagnostics via scan_with_diagnostics) — a capped scan reads as incomplete,
+//! not as clean coverage. Covers the DoS-hardening findings #3 (oversized node not
+//! scanned at Stage 1), #13 (for-range clamped), and the flatten depth cap.
+
+use argon_matrix::{parse_ruleset, Config, Document, RuleSet, ScanLimits};
+
+fn compile(j: &str, limits: ScanLimits) -> RuleSet {
+    let config = Config {
+        limits,
+        ..Default::default()
+    };
+    RuleSet::compile_with(parse_ruleset(j).unwrap(), &config).unwrap()
+}
+
+#[test]
+fn oversized_node_skipped_and_counted() {
+    // The ONLY node carrying the needle is over max_node_bytes → not scanned (Stage 1
+    // prefilter included) → no detection, and the skip is surfaced.
+    let rules = r#"[{"id":"r","name":"n","category":"c","severity":50,
+        "strings":{"s":{"buffer":"*","content":"SECRET"}},"condition":"s"}]"#;
+    let limits = ScanLimits {
+        max_node_bytes: Some(8),
+        ..Default::default()
+    };
+    let e = compile(rules, limits);
+    // 100-byte node (> 8) containing SECRET.
+    let mut buf = vec![b'.'; 100];
+    buf[40..46].copy_from_slice(b"SECRET");
+    let (dets, diag) = e.scan_with_diagnostics(&Document::from_bytes("f", buf));
+    assert!(
+        dets.is_empty(),
+        "oversized node must not match (Stage 1 + 2 skip)"
+    );
+    assert_eq!(diag.nodes_over_max_bytes, 1, "the skip is surfaced");
+
+    // Within the cap it matches and nothing is flagged.
+    let e2 = compile(
+        rules,
+        ScanLimits {
+            max_node_bytes: Some(1024),
+            ..Default::default()
+        },
+    );
+    let mut small = vec![b'.'; 20];
+    small[0..6].copy_from_slice(b"SECRET");
+    let (dets2, diag2) = e2.scan_with_diagnostics(&Document::from_bytes("f", small));
+    assert_eq!(dets2.len(), 1);
+    assert_eq!(diag2.nodes_over_max_bytes, 0);
+}
+
+#[test]
+fn for_range_clamped_and_counted() {
+    // `for any i in (0..1000): uint8(i) == 'X'`; the 'X' is at offset 500. With a cap
+    // of 10 the loop is clamped to the first 10 offsets → miss, and the clamp shows up.
+    let rules = r#"[{"id":"r","name":"n","category":"c","severity":50,
+        "strings":{},"condition":"for any i in (0..1000) : ( uint8(i) == 88 )"}]"#;
+    let mut buf = vec![b'.'; 600];
+    buf[500] = b'X'; // 88
+    let doc = Document::from_bytes("f", buf);
+
+    let capped = compile(
+        rules,
+        ScanLimits {
+            max_for_iterations: Some(10),
+            ..Default::default()
+        },
+    );
+    let (dets, diag) = capped.scan_with_diagnostics(&doc);
+    assert!(dets.is_empty(), "clamped loop never reaches offset 500");
+    assert_eq!(diag.for_iterations_clamped, 1, "the clamp is surfaced");
+
+    // Uncapped, the loop reaches offset 500 and matches; no clamp recorded.
+    let uncapped = compile(rules, ScanLimits::default());
+    let (dets2, diag2) = uncapped.scan_with_diagnostics(&doc);
+    assert_eq!(dets2.len(), 1);
+    assert_eq!(diag2.for_iterations_clamped, 0);
+}
+
+#[test]
+fn clamped_for_all_does_not_false_positive() {
+    // `for all i in (0..1000): uint8(i) == '.'` — the FIRST 10 bytes are '.', the rest
+    // are not. With a cap of 10 the loop only verifies the matching prefix; reporting
+    // `all` satisfied there would be a FALSE POSITIVE (a fired detection that's wrong).
+    // A clamped `all` must NOT fire, and the clamp is surfaced.
+    let rules = r#"[{"id":"r","name":"n","category":"c","severity":50,
+        "strings":{},"condition":"for all i in (0..1000) : ( uint8(i) == 46 )"}]"#;
+    let mut buf = vec![b'X'; 600];
+    buf[..10].fill(b'.'); // only the first 10 satisfy the body
+    let doc = Document::from_bytes("f", buf);
+
+    let capped = compile(
+        rules,
+        ScanLimits {
+            max_for_iterations: Some(10),
+            ..Default::default()
+        },
+    );
+    let (dets, diag) = capped.scan_with_diagnostics(&doc);
+    assert!(
+        dets.is_empty(),
+        "a clamped `for all` must not fire (the unverified tail is unknown)"
+    );
+    assert_eq!(diag.for_iterations_clamped, 1, "the clamp is surfaced");
+
+    // Sanity: uncapped, the same rule correctly does NOT fire (byte 10 != '.').
+    let uncapped = compile(rules, ScanLimits::default());
+    assert!(uncapped.scan(&doc).is_empty());
+}
+
+#[test]
+fn hash_radius_clamped_surfaced_and_drops_distant_match() {
+    // A phash rule willing to match within Hamming 30; the doc phash is 16 bits away.
+    let rules = r#"[{"id":"r","name":"n","category":"c","severity":50,
+        "strings":{"h":{"buffer":"phash","hamming":"f0f0f0f0f0f0f0f0","max_distance":30}},
+        "condition":"h"}]"#;
+    // 0f0f… flips the first two bytes (8 bits each) → 16 bits from the reference.
+    let doc = Document::from_json(&serde_json::json!({"phash": "0f0ff0f0f0f0f0f0"}));
+
+    // Uncapped: 16 <= 30 → matches, nothing flagged.
+    let e = compile(rules, ScanLimits::default());
+    let (dets, diag) = e.scan_with_diagnostics(&doc);
+    assert_eq!(dets.len(), 1);
+    assert_eq!(diag.hash_radius_clamped, 0);
+
+    // Capped at 8: the 16-bit match is beyond the cap → dropped, and the clamp shows up.
+    let capped = compile(
+        rules,
+        ScanLimits {
+            max_hash_radius: Some(8),
+            ..Default::default()
+        },
+    );
+    let (dets2, diag2) = capped.scan_with_diagnostics(&doc);
+    assert!(
+        dets2.is_empty(),
+        "a match beyond the radius cap must be dropped"
+    );
+    assert_eq!(diag2.hash_radius_clamped, 1, "the clamp is surfaced");
+}
+
+#[test]
+fn flatten_truncation_surfaced_in_scan() {
+    // A document deeper than the build-time flatten cap reports its truncation count
+    // through the same scan diagnostics.
+    let mut v = serde_json::json!({"v": 1});
+    for _ in 0..50 {
+        v = serde_json::json!({ "a": v });
+    }
+    let doc = Document::from_tree_with_max_depth(&v, 5);
+    let rules = r#"[{"id":"r","name":"n","category":"c","severity":50,
+        "strings":{"s":{"buffer":"*","content":"zzz"}},"condition":"s"}]"#;
+    let e = compile(rules, ScanLimits::default());
+    let (_dets, diag) = e.scan_with_diagnostics(&doc);
+    assert!(
+        diag.flatten_truncations > 0,
+        "flatten truncation surfaced via scan"
+    );
+}

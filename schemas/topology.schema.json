@@ -1,0 +1,47 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "argon-matrix correlation topology",
+  "description": "Declarative wiring for cross-store correlation: which stores feed the engine and each source's join key / timestamp. Paired with a rules document; together they let a deployment run with no per-deployment code. Build with argon_matrix::build_correlation_backend.",
+  "type": "object",
+  "required": ["key_field", "ts_field", "stores"],
+  "additionalProperties": false,
+  "properties": {
+    "key_field": { "type": "string", "description": "Canonical key field the rules select on (e.g. __corr_key)." },
+    "ts_field": { "type": "string", "description": "Canonical timestamp field for ordering/merge (e.g. __corr_ts)." },
+    "stores": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/store" } }
+  },
+  "$defs": {
+    "store": {
+      "type": "object",
+      "required": ["type", "sources"],
+      "additionalProperties": false,
+      "properties": {
+        "type": { "enum": ["mongo", "postgres", "pg", "sqlite", "opensearch", "os"] },
+        "uri": { "type": "string", "description": "mongo (mongodb://…) / opensearch (http://…) URL. May be env:VAR." },
+        "db": { "type": "string", "description": "mongo database name." },
+        "conn": { "type": "string", "description": "postgres libpq DSN. May be env:VAR." },
+        "path": { "type": "string", "description": "sqlite file path. May be env:VAR." },
+        "any_field": { "type": "string", "description": "catch-all text field for unmapped buffers (default doc_text)." },
+        "mapping": {
+          "type": "object",
+          "description": "buffer name -> store field path(s) the rule's selectors resolve to.",
+          "additionalProperties": { "type": "array", "items": { "type": "string" } }
+        },
+        "sources": { "type": "array", "items": { "$ref": "#/$defs/source" } }
+      }
+    },
+    "source": {
+      "type": "object",
+      "required": ["join", "ts"],
+      "additionalProperties": false,
+      "properties": {
+        "name": { "type": "string" },
+        "collection": { "type": "string" },
+        "table": { "type": "string" },
+        "index": { "type": "string" },
+        "join": { "type": "string", "description": "dotted path to the join key (normalized onto key_field)." },
+        "ts": { "type": "string", "description": "dotted path to the timestamp (normalized onto ts_field)." }
+      }
+    }
+  }
+}

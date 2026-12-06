@@ -1,0 +1,25 @@
+{
+  "manifest_version": 3,
+  "name": "argon-matrix scanner",
+  "version": "0.0.1",
+  "description": "Client-side detection engine demo: argon-matrix (wasm) scanning DOM snapshots + perceptual image hashes against a phishing ruleset. Page content never leaves the machine.",
+  "permissions": ["storage"],
+  "background": {
+    "service_worker": "worker.js",
+    "type": "module"
+  },
+  "content_scripts": [
+    {
+      "matches": ["http://*/*", "https://*/*"],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ],
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "argon-matrix scan results"
+  },
+  "content_security_policy": {
+    "extension_pages": "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'"
+  }
+}

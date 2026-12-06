@@ -1,0 +1,16 @@
+{
+  "extraction": {
+    "entries": [
+      { "content_type": "text/html", "ocr": "Welcome to the portal", "qr": [] },
+      {
+        "content_type": "application/x-dosexec",
+        "ExploitClass": "PE_DROPPER",
+        "ocr": "Please verify your account and enter your PASSWORD to continue",
+        "qr": ["http://login.evil.zip/now"]
+      }
+    ]
+  },
+  "pages": [
+    { "phash": "f0f0f0f0f0f0f0f2" }
+  ]
+}

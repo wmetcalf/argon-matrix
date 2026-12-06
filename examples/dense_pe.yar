@@ -1,0 +1,35 @@
+rule dense_pe_substrings
+{
+    strings:
+        $a00 = "This program cannot be run in DOS mode"
+        $a01 = "kernel32.dll"
+        $a02 = "KERNEL32.DLL"
+        $a03 = "GetProcAddress"
+        $a04 = "LoadLibraryA"
+        $a05 = "VirtualAlloc"
+        $a06 = "GetModuleHandleA"
+        $a07 = ".text"
+        $a08 = ".rdata"
+        $a09 = ".data"
+        $a10 = ".rsrc"
+        $a11 = ".reloc"
+        $a12 = "user32.dll"
+        $a13 = "advapi32.dll"
+        $a14 = "ntdll.dll"
+        $a15 = "msvcrt.dll"
+        $a16 = "ole32.dll"
+        $a17 = "shell32.dll"
+        $a18 = "ExitProcess"
+        $a19 = "GetCommandLineA"
+        $a20 = "WriteFile"
+        $a21 = "ReadFile"
+        $a22 = "CreateFileA"
+        $a23 = "RegOpenKeyExA"
+        $a24 = "GetLastError"
+        $a25 = "HeapAlloc"
+        $a26 = "Sleep"
+        $a27 = "WaitForSingleObject"
+        $a28 = "CloseHandle"
+    condition:
+        any of them
+}

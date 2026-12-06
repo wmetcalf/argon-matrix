@@ -1,0 +1,5 @@
+module CArgonMatrix {
+    header "shim.h"
+    link "argon_matrix"
+    export *
+}

@@ -1,0 +1,6 @@
+comment = 'pg_argon_matrix: the argon-matrix detection engine, in-database'
+default_version = '@CARGO_VERSION@'
+module_pathname = 'pg_argon_matrix'
+relocatable = false
+superuser = true
+trusted = false

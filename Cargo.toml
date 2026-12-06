@@ -1,0 +1,142 @@
+[package]
+name = "argon-matrix"
+version = "0.0.1"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Embeddable multi-modal detection-rule engine (binary + structured + perceptual). WORKING NAME — see DESIGN.md."
+repository = "https://github.com/wmetcalf/argon-matrix"
+
+[lib]
+# rlib for Rust consumers + cdylib/staticlib for the C ABI (see the `capi`
+# feature and include/argon_matrix.h). The C symbols only exist under `capi`.
+crate-type = ["lib", "cdylib", "staticlib"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+aho-corasick = "1"
+memchr = "2"
+regex = "1"
+regex-syntax = "0.8"
+fancy-regex = "0.18"
+thiserror = "2"
+rosetta-squint-hash = "1"
+# TLSH fuzzy hashing (whole-artifact locality-sensitive similarity) — the `tlsh`
+# matcher. Pure Rust, tiny; the malware-clustering companion to the MinHash / phash
+# similarity predicates.
+tlsh-fixed = "0.1"
+# Content-addressed enrichment cache: SHA-256 of the bytes sent to a tool keys the
+# result cache, so a tool never runs twice for the same (engine, input). Crypto
+# digest (not a fast hash) so an adversarial collision can never serve a wrong
+# cached parse. Pure-Rust, tiny. See `enrich::CachingEnricher`.
+sha2 = "0.10"
+# RGBA->perceptual-hash for the C ABI's `argon_matrix_phash_rgba` (canvas pixels ->
+# rosetta-squint phash hex). Only pulled by the `capi` feature; png-only, pure Rust.
+image = { version = "0.25", optional = true, default-features = false }
+# (pcre2 is a target dependency — see the [target.'cfg(...)'] section below.)
+# Optional: vectorscan MPM backend (vendors + builds vectorscan via CMake).
+vectorscan-rs = { version = "0.0.6", optional = true }
+# Optional: data-parallel bulk scanning (the `parallel` feature; `scan_many`).
+rayon = { version = "1", optional = true }
+# Optional: Sigma rule importer (YAML). serde_norway is the maintained serde_yaml fork.
+serde_norway = { version = "0.9", optional = true }
+# Optional: PyO3 Python bindings. abi3-py38 = stable ABI (min CPython 3.8). The
+# interpreter-linking feature is chosen by the cargo feature that turns this on
+# (`python` -> auto-initialize for the embedded-test path; `python-extension` ->
+# extension-module for the maturin wheel), NOT here — the two are incompatible.
+pyo3 = { version = "0.24", optional = true, features = ["abi3-py38"] }
+# Optional live store backends (each behind its own feature; see `store_live`).
+# All driven through blocking/sync APIs so the optional features stay simple.
+mongodb = { version = "3", optional = true, features = ["sync"] }
+postgres = { version = "0.19", optional = true, features = ["with-serde_json-1"] }
+# reqwest (blocking) for the OpenSearch backend — handles the >100 deprecation
+# headers a real OpenSearch/arkime _search returns (ureq caps at 100). Gated, so
+# the heavier dep never reaches the default build.
+reqwest = { version = "0.12", optional = true, default-features = false, features = [
+    "blocking",
+    "json",
+    "rustls-tls",
+] }
+# Optional native SQLite backend. `bundled` builds an embedded SQLite (no system
+# lib / install needed); `functions` exposes create_scalar_function for the UDF
+# that runs the real engine in-DB. See `store_live::SqliteBackend`.
+rusqlite = { version = "0.32", optional = true, features = ["bundled", "functions"] }
+
+# PCRE2-JIT: the byte-exact deepest regex tier and the required executor for `wide`
+# look-around/back-reference patterns. A HARD dependency on every native target
+# (pcre2-sys vendors and builds the C source — no system libpcre2-dev needed), and on
+# WASI (wasm32-wasip1 has a C sysroot; JIT is disabled — see vendor/pcre2-sys). It is
+# excluded ONLY on bare wasm (wasm32-unknown-unknown: no C toolchain), where the PCRE2
+# tier fails closed at rule-compile time (matcher::build_pcre) and fancy-regex covers
+# non-wide look-around/back-references. Keep this cfg in sync with build.rs (no_pcre2).
+[target.'cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))'.dependencies]
+pcre2 = "0.2"
+
+[features]
+default = []
+# Expose the C ABI (`extern "C"`) surface in the `ffi` module. Off by default so
+# the pure-Rust build and tests are unaffected. Pulls `image` for the RGBA->phash
+# helper (`argon_matrix_phash_rgba`) — used by wasm hosts to hash canvas pixels.
+capi = ["dep:image"]
+# PyO3 Python bindings (the `python` module), off by default. Enable EXACTLY ONE:
+#   python            embedded interpreter (auto-initialize) — `cargo test --features python`.
+#   python-extension  maturin wheel (extension-module, does not link libpython).
+# They are mutually exclusive at link time; enabling both is a compile error.
+python = ["dep:pyo3", "pyo3/auto-initialize"]
+python-extension = ["dep:pyo3", "pyo3/extension-module"]
+# Store-backed detection (atom pushdown): the `store` module + in-memory backend.
+store = []
+# Reference in-process `Enricher` that spawns allow-listed command-line tools for
+# content-gated detection-as-code (`enrich`). Off by default — the engine emits
+# enrichment requests with no feature; only the process-spawning executor is gated.
+command-enricher = []
+# Reference in-process `Enricher` that calls an OpenAI-compatible chat-completions
+# LLM endpoint (Qwen3/vLLM/SGLang/Ollama) for AI-gated inspection — the cheap rule
+# gate decides WHEN to spend the expensive call; the engine never calls out itself.
+llm-enricher = ["dep:reqwest"]
+# Live store backends in `store_live`, each layering on `store` (off by default,
+# own deps). They run the existing emitters' queries against a real store and
+# return candidates to `StoreScanner` (Stage 2 stays the authority).
+mongo-live = ["store", "dep:mongodb"]
+pg-live = ["store", "dep:postgres"]
+os-live = ["store", "dep:reqwest"]
+# Native SQLite backend: runs the real engine *inside* SQLite via a UDF (the
+# native methodology), with a generic candidacy fallback. Embedded — no install.
+sqlite-live = ["store", "dep:rusqlite"]
+# Use vectorscan for the literal MPM prefilter instead of aho-corasick.
+vectorscan = ["dep:vectorscan-rs"]
+# Data-parallel bulk scanning: `RuleSet::scan_many` over a slice of documents via
+# rayon, with per-thread scratch reuse. For corpus sweeps / bulk throughput.
+parallel = ["dep:rayon"]
+# Sigma rule importer (`sigma` module): translate Sigma YAML detections to argon
+# rules — the log/event half of detection engineering (YARA is the bytes half).
+sigma = ["dep:serde_norway"]
+
+[dev-dependencies]
+# Lean criterion (no plotters/rayon) — just the bench harness. See benches/scan.rs.
+criterion = { version = "0.5", default-features = false, features = ["cargo_bench_support"] }
+# Property testing for the `wide` widener's differential round-trip harness.
+proptest = "1"
+
+[[bench]]
+name = "scan"
+harness = false
+
+[[example]]
+name = "mongo_pushdown"
+required-features = ["store"]
+
+[[example]]
+name = "mongo_live"
+required-features = ["mongo-live"]
+
+[[example]]
+name = "os_live"
+required-features = ["os-live"]
+
+# Vendored pcre2-sys with a one-branch patch: skip the sljit JIT on wasm targets
+# (sljit has no wasm backend; wasm forbids runtime codegen). Identical to crates.io
+# 0.2.10 on every other target (JIT unchanged), so native builds are unaffected —
+# this only unblocks the wasm32-wasip1 PCRE2 build. See vendor/pcre2-sys/build.rs.
+[patch.crates-io]
+pcre2-sys = { path = "vendor/pcre2-sys" }

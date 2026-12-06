@@ -1,0 +1,93 @@
+[
+  {
+    "id": "dl:pe_executable",
+    "name": "Downloaded PE/DOS executable (MZ header)",
+    "category": "download_exe",
+    "severity": 45,
+    "confidence": 0.9,
+    "strings": { "mz": { "buffer": "*", "hex": "4D 5A" } },
+    "condition": "mz and uint16(0) == 0x5A4D"
+  },
+  {
+    "id": "dl:wide_injection_api",
+    "name": "Wide (UTF-16LE) process-injection API string in a download",
+    "category": "download_malware",
+    "severity": 70,
+    "confidence": 0.7,
+    "strings": {
+      "api": {
+        "buffer": "*",
+        "re": "(VirtualAllocEx|CreateRemoteThread|WriteProcessMemory)",
+        "wide": true
+      }
+    },
+    "condition": "api"
+  },
+  {
+    "id": "dl:upx_packed",
+    "name": "UPX-packed binary",
+    "category": "download_packed",
+    "severity": 40,
+    "confidence": 0.6,
+    "strings": { "upx": { "buffer": "*", "content": "UPX!" } },
+    "condition": "upx"
+  },
+  {
+    "id": "dl:script_dropper",
+    "name": "Script that evaluates a base64-decoded payload",
+    "category": "download_script",
+    "severity": 60,
+    "confidence": 0.65,
+    "strings": {
+      "evb": {
+        "buffer": "*",
+        "re": "eval\\s*\\(\\s*atob\\s*\\((?!\\s*['\"]\\s*['\"])",
+        "engine": "fancy"
+      }
+    },
+    "condition": "evb"
+  },
+
+  {
+    "id": "phish:credential_form_urgency",
+    "name": "Credential form with urgency/verification language",
+    "category": "phishing",
+    "severity": 80,
+    "confidence": 0.7,
+    "strings": {
+      "pw": { "buffer": "html", "re": "type=[\"']?password", "nocase": true },
+      "urgency": {
+        "buffer": "text",
+        "re": "(verify your account|account (has been )?suspended|unusual activity|confirm your identity)",
+        "nocase": true
+      }
+    },
+    "condition": "pw and urgency"
+  },
+  {
+    "id": "phish:brand_name_lookalike_host",
+    "name": "Brand-lookalike hostname (digit/homoglyph substitution)",
+    "category": "phishing",
+    "severity": 75,
+    "confidence": 0.8,
+    "strings": {
+      "lookalike": {
+        "buffer": "url",
+        "re": "https?://[^/]*(paypa1|payp4l|micros0ft|g00gle|amaz0n|app1e)[^/]*/",
+        "nocase": true
+      }
+    },
+    "condition": "lookalike"
+  },
+  {
+    "id": "img:brand_logo_lookalike",
+    "name": "Page image perceptually matches protected brand logo",
+    "category": "phishing_visual",
+    "severity": 90,
+    "confidence": 0.85,
+    "strings": {
+      "logo": { "buffer": "phash", "hamming": "802a552a572f5f2f", "max_distance": 10 }
+    },
+    "condition": "logo"
+  }
+]

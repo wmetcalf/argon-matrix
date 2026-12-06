@@ -1,0 +1,33 @@
+# maturin packaging for the PyO3 bindings (the `python-extension` cargo feature).
+#
+# Build an importable wheel:   maturin build --release    (reads this file)
+# Develop into the active venv: maturin develop --release
+#
+# maturin enables the `python-extension` feature below (pyo3 `extension-module`,
+# so the wheel does not link libpython) and takes the version from Cargo.toml.
+# The Rust test path is separate: `cargo test --features python` (auto-initialize).
+[build-system]
+requires = ["maturin>=1.5,<2"]
+build-backend = "maturin"
+
+[project]
+name = "argon-matrix"
+description = "Embeddable multi-modal detection-rule engine (binary + structured + perceptual)."
+readme = "README.md"
+requires-python = ">=3.8"
+license = { text = "MIT OR Apache-2.0" }
+classifiers = [
+    "Programming Language :: Rust",
+    "Programming Language :: Python :: Implementation :: CPython",
+    "Programming Language :: Python :: Implementation :: PyPy",
+]
+dynamic = ["version"]
+
+[project.urls]
+Repository = "https://github.com/wmetcalf/argon-matrix"
+
+[tool.maturin]
+# Build only the wheel-safe feature; `python` (auto-initialize) must stay off.
+features = ["python-extension"]
+module-name = "argon_matrix"
+# abi3 wheel (cp38-abi3): one wheel works across CPython >= 3.8.

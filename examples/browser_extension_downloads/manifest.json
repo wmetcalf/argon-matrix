@@ -1,0 +1,26 @@
+{
+  "manifest_version": 3,
+  "name": "argon-matrix scanner (pages + downloads)",
+  "version": "0.0.1",
+  "description": "Client-side detection with the FULL argon-matrix engine (WASI/PCRE2) in wasm: scans page DOM + perceptual image hashes AND scans downloaded files' bytes (YARA-style signatures, wide/look-around). Nothing leaves the machine.",
+  "permissions": ["storage", "downloads", "notifications"],
+  "host_permissions": ["http://*/*", "https://*/*"],
+  "background": {
+    "service_worker": "worker.js",
+    "type": "module"
+  },
+  "content_scripts": [
+    {
+      "matches": ["http://*/*", "https://*/*"],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ],
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "argon-matrix results"
+  },
+  "content_security_policy": {
+    "extension_pages": "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'"
+  }
+}

@@ -1,0 +1,28 @@
+[
+  {
+    "id": "flag:cape_yara_hit",
+    "name": "Sample statically flagged by CAPE YARA",
+    "category": "correlation",
+    "severity": 10,
+    "silent": true,
+    "strings": {
+      "hit": { "buffer": "cape_yara", "content": "AsyncRAT" }
+    },
+    "condition": "hit",
+    "key": [ { "buffer": "__corr_key" } ],
+    "ts": { "buffer": "__corr_ts" },
+    "state": { "set": ["yara_flagged"] }
+  },
+  {
+    "id": "beh:injection_after_yara",
+    "name": "YARA-flagged sample injected into another process at runtime",
+    "category": "correlation",
+    "severity": 90,
+    "strings": {
+      "inject": { "buffer": "api", "content": "WriteProcessMemory" }
+    },
+    "condition": "inject and isset(yara_flagged)",
+    "key": [ { "buffer": "__corr_key" } ],
+    "ts": { "buffer": "__corr_ts" }
+  }
+]

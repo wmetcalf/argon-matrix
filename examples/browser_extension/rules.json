@@ -1,0 +1,63 @@
+[
+  {
+    "id": "phish:credential_form_urgency",
+    "name": "Credential form with urgency/verification language",
+    "category": "phishing",
+    "severity": 80,
+    "confidence": 0.7,
+    "strings": {
+      "pw": { "buffer": "html", "re": "type=[\"']?password", "nocase": true },
+      "urgency": {
+        "buffer": "text",
+        "re": "(verify your account|account (has been )?suspended|unusual activity|confirm your identity)",
+        "nocase": true
+      }
+    },
+    "condition": "pw and urgency"
+  },
+  {
+    "id": "phish:brand_name_lookalike_host",
+    "name": "Brand-lookalike hostname (digit/homoglyph substitution)",
+    "category": "phishing",
+    "severity": 75,
+    "confidence": 0.8,
+    "strings": {
+      "lookalike": {
+        "buffer": "url",
+        "re": "https?://[^/]*(paypa1|payp4l|micros0ft|g00gle|amaz0n|app1e)[^/]*/",
+        "nocase": true
+      }
+    },
+    "condition": "lookalike"
+  },
+  {
+    "id": "js:eval_atob_obfuscation",
+    "name": "Inline script evaluates base64-decoded payload",
+    "category": "obfuscated_js",
+    "severity": 60,
+    "confidence": 0.6,
+    "strings": {
+      "evb": {
+        "buffer": "scripts",
+        "re": "eval\\s*\\(\\s*atob\\s*\\((?!\\s*['\"]\\s*['\"])",
+        "engine": "fancy"
+      }
+    },
+    "condition": "evb"
+  },
+  {
+    "id": "img:brand_logo_lookalike",
+    "name": "Page image perceptually matches protected brand logo",
+    "category": "phishing_visual",
+    "severity": 90,
+    "confidence": 0.85,
+    "strings": {
+      "logo": {
+        "buffer": "phash",
+        "hamming": "802a552a572f5f2f",
+        "max_distance": 10
+      }
+    },
+    "condition": "logo"
+  }
+]

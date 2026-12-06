@@ -1,0 +1,23 @@
+{
+  "key_field": "__corr_key",
+  "ts_field": "__corr_ts",
+  "stores": [
+    {
+      "type": "mongo",
+      "uri": "env:CUCKOO_MONGO_URI",
+      "db": "cuckoo",
+      "sources": [
+        { "collection": "analysis", "join": "info.id", "ts": "info.started" }
+      ],
+      "mapping": { "cape_yara": ["target.file.cape_yara"] }
+    },
+    {
+      "type": "postgres",
+      "conn": "env:CALLS_PG_DSN",
+      "sources": [
+        { "table": "calls", "join": "task_id", "ts": "ts" }
+      ],
+      "mapping": { "api": ["calls.api"] }
+    }
+  ]
+}
