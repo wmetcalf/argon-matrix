@@ -143,3 +143,24 @@ fn in_range_rejects_lo_gt_hi() {
     };
     assert!(!ok, "lo>hi rejected");
 }
+
+#[test]
+fn fancy_match_spans_are_source_byte_spans() {
+    use argon_matrix::{Matcher, RegexPref, Value};
+
+    let matcher = Matcher::regex_with("�|é", RegexPref::Fancy, Default::default()).unwrap();
+    let bytes = Value::Bytes(b"x\xff\xc3\xa9\xe2\x82!".to_vec());
+    assert_eq!(matcher.match_spans(&bytes), vec![(1, 1), (2, 2), (4, 2)]);
+    let text = Value::Str("x�é!".to_owned());
+    assert_eq!(matcher.match_spans(&text), vec![(1, 3), (4, 2)]);
+}
+
+#[test]
+fn fancy_match_can_start_before_the_previous_match_end() {
+    use argon_matrix::{Matcher, RegexPref, Value};
+
+    let matcher =
+        Matcher::regex_with(r"�|(?<=\K�)b", RegexPref::Fancy, Default::default()).unwrap();
+    let bytes = Value::Bytes(b"aaaa\xffb".to_vec());
+    assert_eq!(matcher.match_spans(&bytes), vec![(4, 1), (4, 2)]);
+}

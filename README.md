@@ -178,6 +178,21 @@ benchmarks.
 > and OpenSearch (`tests/os_live_soundness.rs`, `ARGON_MATRIX_OS_TEST=<base> cargo test --features os-live`).
 > Each skips silently when its env var is unset.
 
+For a complete stateless OpenSearch scan, use `OpenSearchBackend::scan_bounded`
+(`os-live`). It reads a point-in-time snapshot over a half-open timestamp range
+and returns an error if a page, shard, source document, or matcher is incomplete.
+Stateful rules and rules requiring external enrichment are rejected before opening
+the snapshot.
+Set `with_pit_tiebreaker` to a sortable keyword field that is always present and
+unique within its index. The `os_live` example reads this field from
+`ARGON_MATRIX_OS_PIT_TIEBREAKER` and the bounds from `ARGON_MATRIX_OS_START_MS`
+and `ARGON_MATRIX_OS_END_MS` in epoch milliseconds. Declare `FieldKind::Keyword` for
+fields that faithfully index each whole source value, without normalization or
+omission, and are visible to queries on the parent document. Leave nested-only
+fields at the default `Text` capability so matching runs against `_source`.
+For PostgreSQL cursor scans, use `RuleSet::try_scan_stream` with
+`PostgresEventStream` to distinguish a failed fetch from the end of the stream.
+
 **Content-gated detection-as-code** (the "performance gate") is shipped at the
 engine layer: a rule's `enrich` step gates on a cheap match, and `scan_enriched` /
 `scan_with_enricher` hand the buffer to an external tool (via the `Enricher` trait;

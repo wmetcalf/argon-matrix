@@ -19,7 +19,9 @@
 
 use std::collections::BTreeSet;
 
-use argon_matrix::{parse_ruleset, CorpusBackend, FieldMapping, OpenSearchBackend, RuleSet};
+use argon_matrix::{
+    parse_ruleset, CorpusBackend, FieldKind, FieldMapping, OpenSearchBackend, RuleSet,
+};
 
 const RULE: &str = r#"[{"id":"r:ldap","name":"ldap-proto","category":"net","severity":50,
     "strings":{"m":{"buffer":"protocol","content":"ldap"}},"condition":"m"}]"#;
@@ -32,7 +34,9 @@ fn backend() -> Option<OpenSearchBackend> {
     let base = std::env::var("ARGON_MATRIX_OS_URL").ok()?;
     let index =
         std::env::var("ARGON_MATRIX_OS_INDEX").unwrap_or_else(|_| "arkime_sessions3-*".to_string());
-    let mapping = FieldMapping::identity("__none__").map_name("protocol", ["protocol"]);
+    let mapping = FieldMapping::identity("__none__")
+        .map_name("protocol", ["protocol"])
+        .set_kind("protocol", FieldKind::Keyword);
     Some(OpenSearchBackend::new(base, index, mapping).with_size(10_000))
 }
 

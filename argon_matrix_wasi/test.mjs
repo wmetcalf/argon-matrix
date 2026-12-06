@@ -1,10 +1,12 @@
 // Proves the FULL engine — PCRE2 included — runs in wasm (WASI), matching the
 // byte-exact tiers that bare-wasm (Path A) cannot: `wide` + look-around/back-ref.
-// Run: node argon_matrix_wasi/test.mjs
+// Run: node argon_matrix_wasi/test.mjs [path/to/argon_matrix.wasm]
+import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { loadEngine } from "./argon_matrix_engine.mjs";
+import { loadEngine as loadDownloadEngine } from "../examples/browser_extension_downloads/argon_matrix_engine.mjs";
 
-const wasm = readFileSync(new URL("./argon_matrix.wasm", import.meta.url));
+const wasm = readFileSync(process.argv[2] ?? new URL("./argon_matrix.wasm", import.meta.url));
 const eng = await loadEngine(wasm, { log: () => {} });
 
 let pass = 0, fail = 0;
@@ -78,6 +80,23 @@ console.log("engine version:", eng.version());
   ok(eng.scanJson(rs, JSON.stringify({ images: [{ phash: hex }] })).detections.length === 1,
     "hamming rule matches the computed phash");
   eng.freeRuleset(rs);
+}
+
+// The WASI and download-extension wrappers must both distinguish scan errors
+// from a completed scan with an empty detections array.
+for (const [name, makeEngine] of [["WASI", loadEngine], ["download extension", loadDownloadEngine]]) {
+  const engine = await makeEngine(wasm);
+  const rs = engine.compile("[]");
+  try {
+    assert.deepEqual(engine.scanJson(rs, "{}"), { detections: [] });
+    assert.throws(() => engine.scanJson(rs, "{"), /argon_matrix_scan_json failed/);
+    assert.throws(() => engine.scanJson(rs, "{}\0"), /argon_matrix_scan_json failed/);
+    assert.deepEqual(engine.scanBytes(rs, "empty.txt", new Uint8Array()), { detections: [] });
+    assert.throws(() => engine.scanBytes(0, "empty.txt", new Uint8Array()), /argon_matrix_scan_bytes failed/);
+    ok(true, name + " distinguishes scan errors from clean results");
+  } finally {
+    engine.freeRuleset(rs);
+  }
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);

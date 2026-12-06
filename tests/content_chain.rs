@@ -112,3 +112,56 @@ fn first_step_seeds_the_prefilter_but_still_correct() {
         ))
         .is_empty());
 }
+
+#[test]
+fn overlapping_content_occurrences_can_anchor_the_chain() {
+    let json = r#"[{"id":"x:overlap","name":"n","category":"c","severity":10,
+        "strings":{"m":{"buffer":"*","chain":[
+            {"content":"aba","nocase":true},
+            {"content":"END","within":3}
+        ]}},
+        "condition":"m"}]"#;
+    let engine = rs(json);
+    assert_eq!(
+        engine
+            .scan(&Document::from_bytes("f", b"AbAbAEND".to_vec()))
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn content_must_fit_entirely_within_one_anchor_window() {
+    let json = r#"[{"id":"x:windows","name":"n","category":"c","severity":10,
+        "strings":{"m":{"buffer":"*","chain":[
+            {"content":"A"},
+            {"content":"foo","distance":3,"within":4}
+        ]}},
+        "condition":"m"}]"#;
+    let engine = rs(json);
+    let doc = Document::from_bytes("f", b"A..A..foo..".to_vec());
+    // The two windows overlap, but "foo" extends past the end of the first
+    // window and starts before the second.
+    assert!(engine.scan(&doc).is_empty());
+}
+
+#[test]
+fn repeated_labels_share_reachable_cursors() {
+    use argon_matrix::{ChainStep, ContentStep, Matcher, Value};
+
+    let label = ChainStep::Content(ContentStep {
+        needle: b"OP".to_vec(),
+        within: Some(80),
+        ..Default::default()
+    });
+    let mut steps = vec![label; 12];
+    steps.push(ChainStep::Content(ContentStep {
+        needle: b"CL".to_vec(),
+        within: Some(2),
+        ..Default::default()
+    }));
+    let matcher = Matcher::content_chain(steps);
+    let mut log = b"OP".repeat(40);
+    log.extend_from_slice(b"..CL");
+    assert!(!matcher.is_match(&Value::Bytes(log)));
+}

@@ -4,12 +4,15 @@
 //! [`argon_matrix_scan_bytes`] / [`argon_matrix_scan_json`] a document into a Detections-JSON
 //! string, then release both with [`argon_matrix_ruleset_free`] / [`argon_matrix_string_free`].
 //! The matching C header is `include/argon_matrix.h`.
+//! Rust callers must acknowledge the pointer and ownership contracts with `unsafe`.
 //!
-//! Safety contract: every entry point guards null pointers and is wrapped in
-//! [`catch_unwind`], so a Rust panic can never unwind across the FFI boundary
-//! (a panic surfaces as a null return / error string instead). Returned strings
-//! and handles are owned by the caller and MUST be freed with the matching
-//! `argon_matrix_*_free`; freeing twice or freeing a foreign pointer is undefined.
+//! ```compile_fail,E0133
+//! use argon_matrix::ffi::argon_matrix_string_free;
+//! argon_matrix_string_free(std::ptr::null_mut());
+//! ```
+//!
+//! Returned allocations are owned by the caller. Release them once using the
+//! matching free function, and keep them alive while a call is using them.
 
 use std::ffi::{c_char, CStr, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -36,7 +39,7 @@ unsafe fn c_str<'a>(p: *const c_char) -> Option<&'a str> {
     if p.is_null() {
         return None;
     }
-    CStr::from_ptr(p).to_str().ok()
+    unsafe { CStr::from_ptr(p) }.to_str().ok()
 }
 
 fn scan_to_json(rs: &RuleSet, doc: &Document) -> *mut c_char {
@@ -51,9 +54,13 @@ fn scan_to_json(rs: &RuleSet, doc: &Document) -> *mut c_char {
 /// On success returns a non-null opaque handle and writes null to `*err_out`.
 /// On failure returns null and, when `err_out` is non-null, writes an allocated
 /// error string to `*err_out` (free it with [`argon_matrix_string_free`]).
+///
+/// # Safety
+/// A non-null `rules_json` must point to a readable, NUL-terminated C string that
+/// remains valid and unchanged during the call. A non-null `err_out` must be
+/// aligned and valid for an exclusive write of one `*mut c_char`.
 #[no_mangle]
-#[allow(clippy::not_unsafe_ptr_arg_deref)]
-pub extern "C" fn argon_matrix_compile(
+pub unsafe extern "C" fn argon_matrix_compile(
     rules_json: *const c_char,
     err_out: *mut *mut c_char,
 ) -> *mut RuleSet {
@@ -82,23 +89,30 @@ pub extern "C" fn argon_matrix_compile(
 }
 
 /// Scan a raw byte buffer. Returns an allocated Detections-JSON string (free with
-/// [`argon_matrix_string_free`]), or null on error (null handle, or serialization fails).
-/// `name` may be null (defaults to empty). `data` may be null only when `len` is 0.
+/// [`argon_matrix_string_free`]), or null on error. A null `name` defaults to
+/// empty. A null `data` with positive `len` returns null. A zero `len` scans
+/// an empty buffer, including when `data` is null.
+///
+/// # Safety
+/// A non-null `handle` must be a live handle returned by [`argon_matrix_compile`].
+/// A non-null `name` must point to a readable, NUL-terminated C string. If
+/// `data` is non-null and `len` is positive, it must point to `len` initialized
+/// bytes in one allocation and `len` must not exceed `isize::MAX`. The handle
+/// and inputs must remain valid and unchanged during the call.
 #[no_mangle]
-#[allow(clippy::not_unsafe_ptr_arg_deref)]
-pub extern "C" fn argon_matrix_scan_bytes(
+pub unsafe extern "C" fn argon_matrix_scan_bytes(
     handle: *const RuleSet,
     name: *const c_char,
     data: *const u8,
     len: usize,
 ) -> *mut c_char {
     catch_unwind(AssertUnwindSafe(|| {
-        if handle.is_null() {
+        if handle.is_null() || (data.is_null() && len != 0) {
             return ptr::null_mut();
         }
         let rs = unsafe { &*handle };
         let name = unsafe { c_str(name) }.unwrap_or("").to_string();
-        let bytes = if data.is_null() || len == 0 {
+        let bytes = if len == 0 {
             Vec::new()
         } else {
             unsafe { std::slice::from_raw_parts(data, len) }.to_vec()
@@ -111,9 +125,13 @@ pub extern "C" fn argon_matrix_scan_bytes(
 /// Scan a JSON document string (flattened into the node model). Returns an
 /// allocated Detections-JSON string (free with [`argon_matrix_string_free`]), or null on
 /// error (null handle, invalid UTF-8, or the JSON does not parse).
+///
+/// # Safety
+/// A non-null `handle` must be a live handle returned by [`argon_matrix_compile`].
+/// A non-null `doc_json` must point to a readable, NUL-terminated C string.
+/// Both must remain valid and unchanged during the call.
 #[no_mangle]
-#[allow(clippy::not_unsafe_ptr_arg_deref)]
-pub extern "C" fn argon_matrix_scan_json(
+pub unsafe extern "C" fn argon_matrix_scan_json(
     handle: *const RuleSet,
     doc_json: *const c_char,
 ) -> *mut c_char {
@@ -152,9 +170,12 @@ pub extern "C" fn argon_matrix_state_new(ttl: i64, max_keys: i64) -> *mut Memory
 }
 
 /// Free a state store from [`argon_matrix_state_new`]. Null is a no-op.
+///
+/// # Safety
+/// A non-null `state` must be owned by the caller, returned by
+/// [`argon_matrix_state_new`], and neither in use nor previously freed.
 #[no_mangle]
-#[allow(clippy::not_unsafe_ptr_arg_deref)]
-pub extern "C" fn argon_matrix_state_free(state: *mut MemoryState) {
+pub unsafe extern "C" fn argon_matrix_state_free(state: *mut MemoryState) {
     if state.is_null() {
         return;
     }
@@ -166,9 +187,15 @@ pub extern "C" fn argon_matrix_state_free(state: *mut MemoryState) {
 /// Returns an allocated Detections-JSON string (free with
 /// [`argon_matrix_string_free`]), or null on a null handle / bad JSON. Call
 /// repeatedly over ts-ordered events with the same `state` handle.
+///
+/// # Safety
+/// A non-null `handle` must be a live handle returned by [`argon_matrix_compile`].
+/// A non-null `doc_json` must point to a readable, NUL-terminated C string, and
+/// both inputs must remain valid and unchanged during the call. A non-null
+/// `state` must be a live store from [`argon_matrix_state_new`] and must be
+/// exclusively accessible to this call for its duration.
 #[no_mangle]
-#[allow(clippy::not_unsafe_ptr_arg_deref)]
-pub extern "C" fn argon_matrix_scan_stateful_json(
+pub unsafe extern "C" fn argon_matrix_scan_stateful_json(
     handle: *const RuleSet,
     doc_json: *const c_char,
     state: *mut MemoryState,
@@ -200,9 +227,13 @@ pub extern "C" fn argon_matrix_scan_stateful_json(
 /// verdict) of why each rule did or didn't match the JSON document. Returns an
 /// allocated string (free with [`argon_matrix_string_free`]), or null on a null
 /// handle / bad JSON.
+///
+/// # Safety
+/// A non-null `handle` must be a live handle returned by [`argon_matrix_compile`].
+/// A non-null `doc_json` must point to a readable, NUL-terminated C string.
+/// Both must remain valid and unchanged during the call.
 #[no_mangle]
-#[allow(clippy::not_unsafe_ptr_arg_deref)]
-pub extern "C" fn argon_matrix_explain_json(
+pub unsafe extern "C" fn argon_matrix_explain_json(
     handle: *const RuleSet,
     doc_json: *const c_char,
 ) -> *mut c_char {
@@ -233,9 +264,14 @@ pub extern "C" fn argon_matrix_explain_json(
 /// Like [`argon_matrix_explain_json`] but resolves correlation
 /// (`key`/`isset`/`count`) against `state` — read-only (the store is not
 /// mutated). Null on a null handle/state or bad JSON.
+///
+/// # Safety
+/// A non-null `handle` must be a live handle returned by [`argon_matrix_compile`].
+/// A non-null `doc_json` must point to a readable, NUL-terminated C string.
+/// A non-null `state` must be a live store from [`argon_matrix_state_new`].
+/// All inputs must remain valid and unchanged during the call.
 #[no_mangle]
-#[allow(clippy::not_unsafe_ptr_arg_deref)]
-pub extern "C" fn argon_matrix_explain_stateful_json(
+pub unsafe extern "C" fn argon_matrix_explain_stateful_json(
     handle: *const RuleSet,
     doc_json: *const c_char,
     state: *const MemoryState,
@@ -266,9 +302,12 @@ pub extern "C" fn argon_matrix_explain_stateful_json(
 }
 
 /// Free a ruleset handle returned by [`argon_matrix_compile`]. Null is a no-op.
+///
+/// # Safety
+/// A non-null `handle` must be owned by the caller, returned by
+/// [`argon_matrix_compile`], and neither in use nor previously freed.
 #[no_mangle]
-#[allow(clippy::not_unsafe_ptr_arg_deref)]
-pub extern "C" fn argon_matrix_ruleset_free(handle: *mut RuleSet) {
+pub unsafe extern "C" fn argon_matrix_ruleset_free(handle: *mut RuleSet) {
     if handle.is_null() {
         return;
     }
@@ -276,9 +315,13 @@ pub extern "C" fn argon_matrix_ruleset_free(handle: *mut RuleSet) {
 }
 
 /// Free a string returned by any `argon_matrix_*` function. Null is a no-op.
+///
+/// # Safety
+/// A non-null `s` must be an owned string returned by this API. It must not be
+/// in use or previously freed, and its terminating NUL must be in the original
+/// position without any interior NULs.
 #[no_mangle]
-#[allow(clippy::not_unsafe_ptr_arg_deref)]
-pub extern "C" fn argon_matrix_string_free(s: *mut c_char) {
+pub unsafe extern "C" fn argon_matrix_string_free(s: *mut c_char) {
     if s.is_null() {
         return;
     }
@@ -305,9 +348,13 @@ pub extern "C" fn argon_matrix_alloc(len: usize) -> *mut u8 {
 }
 
 /// Free memory from [`argon_matrix_alloc`]. `len` MUST match the original allocation.
+///
+/// # Safety
+/// If `ptr` is non-null and `len` is positive, `ptr` must be an allocation
+/// returned by [`argon_matrix_alloc`] for exactly `len` bytes that the caller
+/// owns and has not already released. No other code may be using the allocation.
 #[no_mangle]
-#[allow(clippy::not_unsafe_ptr_arg_deref)]
-pub extern "C" fn argon_matrix_dealloc(ptr: *mut u8, len: usize) {
+pub unsafe extern "C" fn argon_matrix_dealloc(ptr: *mut u8, len: usize) {
     if ptr.is_null() || len == 0 {
         return;
     }
@@ -321,10 +368,14 @@ pub extern "C" fn argon_matrix_dealloc(ptr: *mut u8, len: usize) {
 /// C string (free with [`argon_matrix_string_free`]), or null on a size mismatch /
 /// bad input. Lets a wasm host do client-side visual matching without a separate
 /// image module.
+///
+/// # Safety
+/// A non-null `rgba` must point to `rgba_len` initialized bytes in one allocation,
+/// and `rgba_len` must not exceed `isize::MAX`. The bytes must remain valid and
+/// unchanged during the call.
 #[cfg(feature = "capi")]
 #[no_mangle]
-#[allow(clippy::not_unsafe_ptr_arg_deref)]
-pub extern "C" fn argon_matrix_phash_rgba(
+pub unsafe extern "C" fn argon_matrix_phash_rgba(
     width: u32,
     height: u32,
     rgba: *const u8,

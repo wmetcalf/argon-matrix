@@ -5,7 +5,7 @@
 
 use argon_matrix::{
     parse_ruleset, CandidateKeys, CorrelationBackend, CorrelationIr, Detection, Document,
-    EventBatch, EventStream, MemoryEventStore, MemoryState, RuleSet, Selector,
+    EventBatch, EventStream, MemoryEventStore, MemoryState, RuleSet, Selector, StateStore,
 };
 use serde_json::json;
 
@@ -65,6 +65,186 @@ fn correlation_ir_falls_back() {
 
 fn ev(host: &str, event: &str, ts: u64) -> Document {
     Document::from_json(&json!({"host": host, "event": event, "ts": ts}))
+}
+
+#[test]
+fn window_counts_allow_multiple_flag_writes_per_document() {
+    let engine = rs(r#"[
+      {"id":"first","name":"first","category":"c","severity":10,"silent":true,
+       "strings":{"m":{"buffer":"event","content":"login"}},"condition":"m",
+       "key":[{"buffer":"host"}],"ts":{"buffer":"ts"},"state":{"set":["seen"]}},
+      {"id":"second","name":"second","category":"c","severity":10,"silent":true,
+       "strings":{"m":{"buffer":"event","content":"accepted"}},"condition":"m",
+       "key":[{"buffer":"host"}],"ts":{"buffer":"ts"},"state":{"set":["seen"]}},
+      {"id":"hit","name":"hit","category":"c","severity":50,
+       "strings":{"m":{"buffer":"event","content":"ready"}},
+       "condition":"m and count(seen,10) >= 2","key":[{"buffer":"host"}],"ts":{"buffer":"ts"}}
+    ]"#);
+    let docs = vec![ev("a", "login accepted", 1), ev("a", "ready", 2)];
+    let mut full = EventBatch::new(docs.clone());
+    let expected = engine.scan_stream(&mut full, &mut MemoryState::new());
+    assert_eq!(expected.len(), 1);
+    let store = MemoryEventStore::new(docs, Selector::Name("ts".into()));
+    let actual = engine
+        .scan_stream_pushdown(&store, &mut MemoryState::new())
+        .unwrap();
+    assert_eq!(
+        actual.iter().map(|d| &d.rule_id).collect::<Vec<_>>(),
+        vec![&expected[0].rule_id]
+    );
+}
+
+#[test]
+fn sequence_timed_correlation_keeps_events_for_other_keys() {
+    let rules = r#"[
+      {"id":"open","name":"open","category":"c","severity":10,"silent":true,
+       "strings":{"m":{"buffer":"event","content":"open"}},"condition":"m",
+       "key":[{"buffer":"host"}],"state":{"set":["opened"]}},
+      {"id":"closed","name":"closed","category":"c","severity":50,
+       "strings":{"m":{"buffer":"event","content":"close"}},
+       "condition":"m and not isset(opened,1)","key":[{"buffer":"host"}]}
+    ]"#;
+    for rules in [
+        rules.to_owned(),
+        rules.replace(r#""key":["#, r#""ts":{"buffer":"absent"},"key":["#),
+    ] {
+        let engine = rs(&rules);
+        let docs = vec![ev("a", "open", 1), ev("b", "idle", 2), ev("a", "close", 3)];
+        let mut full = EventBatch::new(docs.clone());
+        let expected = engine.scan_stream(&mut full, &mut MemoryState::new());
+        assert_eq!(expected.len(), 1);
+        let store = MemoryEventStore::new(docs, Selector::Name("ts".into()));
+        let actual = engine
+            .scan_stream_pushdown(&store, &mut MemoryState::new())
+            .unwrap();
+        assert_eq!(
+            actual.iter().map(|d| &d.rule_id).collect::<Vec<_>>(),
+            vec![&expected[0].rule_id]
+        );
+    }
+}
+
+#[test]
+fn window_counts_require_the_same_clock_as_replay() {
+    let rules = RULES
+        .replace(
+            r#""ts":{"buffer":"ts"}"#,
+            r#""ts":{"buffer":"source_clock"}"#,
+        )
+        .replace("isset(seen)", "count(seen,3) >= 2")
+        .replace(r#""id":"set""#, r#""id":"set","silent":true"#);
+    let engine = rs(&rules);
+    let docs = vec![
+        ev("a", "login", 1),
+        ev("a", "login", 100),
+        ev("a", "exfil", 101),
+    ];
+    let mut full = EventBatch::new(docs.clone());
+    assert_eq!(
+        engine.scan_stream(&mut full, &mut MemoryState::new()).len(),
+        1
+    );
+    let store = MemoryEventStore::new(docs, Selector::Name("ts".into()));
+    let actual = engine
+        .scan_stream_pushdown(&store, &mut MemoryState::new())
+        .unwrap();
+    assert_eq!(
+        actual
+            .iter()
+            .map(|det| det.rule_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["hit"]
+    );
+}
+
+#[test]
+fn window_candidacy_preserves_zero_thresholds_and_prior_state() {
+    let rules = RULES.replace("isset(seen)", "count(seen,10) >= 2");
+    let exact_zero = rs(&rules.replace(">= 2", "== 0"));
+    let store = MemoryEventStore::new(vec![ev("a", "exfil", 3)], Selector::Name("ts".into()));
+    let hits = exact_zero
+        .scan_stream_pushdown(&store, &mut MemoryState::new())
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+
+    let engine = rs(&rules);
+    let store = MemoryEventStore::new(
+        vec![ev("a", "login", 2), ev("a", "exfil", 3)],
+        Selector::Name("ts".into()),
+    );
+    let mut ongoing = MemoryState::new();
+    ongoing.set("a", "seen", 1);
+    let hits = engine.scan_stream_pushdown(&store, &mut ongoing).unwrap();
+    assert_eq!(
+        hits.iter().map(|d| d.rule_id.as_str()).collect::<Vec<_>>(),
+        vec!["set", "hit"]
+    );
+}
+
+#[test]
+fn window_candidacy_retains_state_writes_for_the_next_batch() {
+    let engine = rs(&RULES
+        .replace("isset(seen)", "count(seen,10) >= 2")
+        .replace(r#""id":"set""#, r#""id":"set","silent":true"#));
+    let clock = Selector::Name("ts".into());
+    let first = MemoryEventStore::new(
+        vec![ev("a", "login", 1), ev("a", "login", 2)],
+        clock.clone(),
+    );
+    let second = MemoryEventStore::new(vec![ev("a", "exfil", 3)], clock);
+    let mut state = MemoryState::new();
+    assert!(engine
+        .scan_stream_pushdown(&first, &mut state)
+        .unwrap()
+        .is_empty());
+    let hits = engine.scan_stream_pushdown(&second, &mut state).unwrap();
+    assert_eq!(
+        hits.iter()
+            .map(|det| det.rule_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["hit"]
+    );
+}
+
+#[test]
+fn composite_best_effort_stream_continues_other_children_after_a_failure() {
+    struct FirstThenError(bool);
+    impl EventStream for FirstThenError {
+        fn next_event(&mut self) -> Option<Document> {
+            self.try_next_event().ok().flatten()
+        }
+        fn try_next_event(&mut self) -> Result<Option<Document>, String> {
+            if std::mem::replace(&mut self.0, false) {
+                Ok(Some(ev("a", "login", 1)))
+            } else {
+                Err("cursor stopped".into())
+            }
+        }
+    }
+    struct Stops;
+    impl CorrelationBackend for Stops {
+        fn candidate_keys(&self, _: &CorrelationIr) -> Option<CandidateKeys> {
+            None
+        }
+        fn stream(&self, _: Option<&CandidateKeys>) -> Result<Box<dyn EventStream>, String> {
+            Ok(Box::new(FirstThenError(true)))
+        }
+    }
+    let healthy = MemoryEventStore::new(vec![ev("a", "exfil", 2)], Selector::Name("ts".into()));
+    let backend = CompositeCorrelationBackend::new(vec![Box::new(Stops), Box::new(healthy)], "ts");
+    let mut legacy = backend.stream(None).unwrap();
+    let mut checked = backend.stream(None).unwrap();
+    let engine = rs(RULES);
+    assert!(engine
+        .scan_stream(&mut legacy, &mut MemoryState::new())
+        .iter()
+        .any(|d| d.rule_id == "hit"));
+    assert_eq!(
+        engine
+            .try_scan_stream(&mut checked, &mut MemoryState::new())
+            .unwrap_err(),
+        "cursor stopped"
+    );
 }
 
 #[test]

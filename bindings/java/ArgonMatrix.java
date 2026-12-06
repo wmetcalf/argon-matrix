@@ -1,13 +1,7 @@
 // Thin Java wrapper over the argon-matrix C ABI (../../include/argon_matrix.h) using the JDK
 // Foreign Function & Memory API (java.lang.foreign), stable since JDK 22.
 //
-// Build the native library first:
-//     cargo build --release --features capi
-// then compile and run, pointing at it:
-//     javac ArgonMatrix.java
-//     java -Dargon_matrix.library=../../target/release/libargon_matrix.so ArgonMatrix   # runs the demo
-//
-// `argon_matrix.library` may be a full path or a bare name resolvable by the OS loader.
+// See README.md for the native build and demo commands.
 package argonmatrix;
 
 import java.lang.foreign.Arena;
@@ -30,6 +24,7 @@ public final class ArgonMatrix implements AutoCloseable {
     private final MethodHandle rulesetFree;
     private final MethodHandle stringFree;
 
+    /** Load an explicit library path or a filename resolvable by the OS loader. */
     public ArgonMatrix(String library) {
         Linker linker = Linker.nativeLinker();
         SymbolLookup lib = SymbolLookup.libraryLookup(library, arena);
@@ -45,8 +40,9 @@ public final class ArgonMatrix implements AutoCloseable {
                 FunctionDescriptor.ofVoid(ADDRESS));
     }
 
+    /** Load the platform library filename unless `argon_matrix.library` is set. */
     public ArgonMatrix() {
-        this(System.getProperty("argon_matrix.library", "argon_matrix"));
+        this(System.getProperty("argon_matrix.library", System.mapLibraryName("argon_matrix")));
     }
 
     /** Compile a ruleset from a JSON string. */
@@ -77,7 +73,9 @@ public final class ArgonMatrix implements AutoCloseable {
      */
     @Override
     public synchronized void close() {
-        arena.close();
+        if (arena.scope().isAlive()) {
+            arena.close();
+        }
     }
 
     /** A compiled ruleset. Close to release it. Thread-safe: scans and close are
@@ -152,7 +150,7 @@ public final class ArgonMatrix implements AutoCloseable {
         }
     }
 
-    /** Tiny demo: java -Dargon_matrix.library=.../libargon_matrix.so ArgonMatrix */
+    /** Run a byte scan and a JSON scan. */
     public static void main(String[] args) {
         String rules = "[{\"id\":\"x:evil\",\"name\":\"n\",\"category\":\"c\",\"severity\":50,"
                 + "\"strings\":{\"m\":{\"buffer\":\"*\",\"content\":\"evil\"}},\"condition\":\"m\"}]";

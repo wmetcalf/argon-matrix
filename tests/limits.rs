@@ -74,5 +74,31 @@ fn max_derived_nodes_caps_capture_explosion() {
             ..Default::default()
         },
     );
-    assert!(capped.scan(&doc).is_empty());
+    let (detections, diagnostics) = capped.scan_with_diagnostics(&doc);
+    assert!(detections.is_empty());
+    assert!(
+        diagnostics.any_capped(),
+        "omitted captures must mark the scan incomplete"
+    );
+    assert_eq!(diagnostics.derived_nodes_omitted, 3);
+}
+
+#[test]
+fn diagnostics_count_projected_captures_that_exceed_max_node_bytes() {
+    let rules = r#"[{"id":"projection","name":"n","category":"c","severity":10,
+        "strings":{"p":{"path":"text","re":"(?P<word>.)","engine":"fancy"},
+                   "m":{"buffer":"cap:word","content":"�"}},"condition":"p and m"}]"#;
+    let doc = Document::from_bytes("text", vec![0xff]);
+    assert_eq!(engine(rules, ScanLimits::default()).scan(&doc).len(), 1);
+    let limited = engine(
+        rules,
+        ScanLimits {
+            max_node_bytes: Some(1),
+            ..ScanLimits::default()
+        },
+    );
+    let (detections, diagnostics) = limited.scan_with_diagnostics(&doc);
+    assert!(detections.is_empty());
+    assert_eq!(diagnostics.nodes_over_max_bytes, 0);
+    assert_eq!(diagnostics.derived_nodes_omitted, 1);
 }

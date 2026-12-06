@@ -6,8 +6,8 @@
 //! offset/depth/distance/within + `byte_jump` cursor steps — via the memmem SPM
 //! after the MPM prefilter),
 //! `Regex` (linear `regex` → fancy-regex → PCRE2 cascade with a per-rule engine
-//! override, and atom extraction for all three engines via sound
-//! over-approximation), `Hex` (YARA-style hex strings: fixed bytes, `??`/nibble
+//! override, and atom extraction where the selected dialect provides a sound
+//! raw-byte proof), `Hex` (YARA-style hex strings: fixed bytes, `??`/nibble
 //! wildcards, bounded `[n-m]` jumps → a byte-mode linear regex; longest fixed-run
 //! atom), `ByteTest`/`IsDataAt` (Suricata byte ops), `Balanced`
 //! (Lua `%b` / tag-pair extraction with a recursive sub-matcher), `Compare`,
@@ -18,8 +18,52 @@
 //! predicates match inside, evaluated in the scanner's topological order.
 //! Roadmap: base64 content modifier.
 
+use std::borrow::Cow;
+use std::cell::Cell;
+
 use crate::config::Pcre2Config;
 use crate::model::Value;
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct MatcherDiagnostics {
+    pub regex_errors: usize,
+    pub balanced_extracts_capped: usize,
+}
+
+thread_local! {
+    static MATCHER_DIAGNOSTICS: Cell<Option<MatcherDiagnostics>> = const { Cell::new(None) };
+}
+
+pub(crate) fn with_matcher_diagnostics<T>(scan: impl FnOnce() -> T) -> (T, MatcherDiagnostics) {
+    struct Restore(Option<MatcherDiagnostics>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            MATCHER_DIAGNOSTICS.with(|counts| counts.set(self.0));
+        }
+    }
+
+    let _restore =
+        Restore(MATCHER_DIAGNOSTICS.with(|c| c.replace(Some(MatcherDiagnostics::default()))));
+    let value = scan();
+    let counts = MATCHER_DIAGNOSTICS.with(Cell::get).unwrap_or_default();
+    (value, counts)
+}
+
+fn record_matcher_issue(counter: impl FnOnce(&mut MatcherDiagnostics) -> &mut usize) {
+    MATCHER_DIAGNOSTICS.with(|counts| {
+        if let Some(mut current) = counts.get() {
+            let count = counter(&mut current);
+            *count = count.saturating_add(1);
+            counts.set(Some(current));
+        }
+    });
+}
+
+fn regex_result<T, E>(result: Result<T, E>) -> Option<T> {
+    result
+        .inspect_err(|_| record_matcher_issue(|counts| &mut counts.regex_errors))
+        .ok()
+}
 
 /// Comparison operator for [`Matcher::Compare`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,17 +146,13 @@ impl RegexEngine {
     fn is_match(&self, v: &Value) -> bool {
         match self {
             RegexEngine::Linear(re) => v.as_bytes().is_some_and(|b| re.is_match(b)),
-            RegexEngine::Fancy(re) => match v.as_str() {
-                Some(s) => re.is_match(s).unwrap_or(false),
-                // fancy-regex is &str-based; for raw bytes, match the lossy form.
-                None => v
-                    .as_bytes()
-                    .is_some_and(|b| re.is_match(&String::from_utf8_lossy(b)).unwrap_or(false)),
-            },
+            RegexEngine::Fancy(re) => {
+                fancy_text(v).is_some_and(|s| regex_result(re.is_match(&s)).unwrap_or(false))
+            }
             #[cfg(not(no_pcre2))]
             RegexEngine::Pcre(re) => v
                 .as_bytes()
-                .is_some_and(|b| re.is_match(b).unwrap_or(false)),
+                .is_some_and(|b| regex_result(re.is_match(b)).unwrap_or(false)),
         }
     }
 
@@ -121,23 +161,12 @@ impl RegexEngine {
         match self {
             RegexEngine::Linear(re) => v.as_bytes().map_or(0, |b| re.find_iter(b).count()),
             RegexEngine::Fancy(re) => {
-                let owned;
-                let s: &str = match v.as_str() {
-                    Some(s) => s,
-                    None => match v.as_bytes() {
-                        Some(b) => {
-                            owned = String::from_utf8_lossy(b).into_owned();
-                            owned.as_str()
-                        }
-                        None => return 0,
-                    },
-                };
-                re.find_iter(s).filter_map(|m| m.ok()).count()
+                fancy_text(v).map_or(0, |s| re.find_iter(&s).map_while(regex_result).count())
             }
             #[cfg(not(no_pcre2))]
             RegexEngine::Pcre(re) => v
                 .as_bytes()
-                .map_or(0, |b| re.find_iter(b).filter_map(|m| m.ok()).count()),
+                .map_or(0, |b| re.find_iter(b).map_while(regex_result).count()),
         }
     }
 
@@ -147,27 +176,11 @@ impl RegexEngine {
             RegexEngine::Linear(re) => v.as_bytes().map_or(Vec::new(), |b| {
                 re.find_iter(b).map(|m| (m.start(), m.len())).collect()
             }),
-            RegexEngine::Fancy(re) => {
-                let owned;
-                let s: &str = match v.as_str() {
-                    Some(s) => s,
-                    None => match v.as_bytes() {
-                        Some(b) => {
-                            owned = String::from_utf8_lossy(b).into_owned();
-                            owned.as_str()
-                        }
-                        None => return Vec::new(),
-                    },
-                };
-                re.find_iter(s)
-                    .filter_map(|m| m.ok())
-                    .map(|m| (m.start(), m.end() - m.start()))
-                    .collect()
-            }
+            RegexEngine::Fancy(re) => fancy_spans(re, v),
             #[cfg(not(no_pcre2))]
             RegexEngine::Pcre(re) => v.as_bytes().map_or(Vec::new(), |b| {
                 re.find_iter(b)
-                    .filter_map(|m| m.ok())
+                    .map_while(regex_result)
                     .map(|m| (m.start(), m.end() - m.start()))
                     .collect()
             }),
@@ -198,11 +211,9 @@ impl RegexEngine {
         }
     }
 
-    /// Extract every `names` capture across ALL matches in `v`, pushing
-    /// `(group_name, captured_bytes)` into `out`. A captured substring is always
-    /// a substring of `v`, which is why derived `cap:` buffers don't break the
-    /// MPM prefilter's soundness (a consumer's atom is still present in the
-    /// original buffer).
+    /// Extract each requested group across all matches. Linear and PCRE2 captures
+    /// preserve source bytes. Fancy captures contain UTF-8 bytes from the same
+    /// lossy text view used for matching, including any replacement characters.
     fn collect_captures(&self, v: &Value, names: &[String], out: &mut Vec<(String, Vec<u8>)>) {
         if names.is_empty() {
             return;
@@ -220,22 +231,12 @@ impl RegexEngine {
                 }
             }
             RegexEngine::Fancy(re) => {
-                // fancy-regex is &str-based; for raw bytes use the same lossy form.
-                let owned;
-                let s: &str = match v.as_str() {
-                    Some(s) => s,
-                    None => match v.as_bytes() {
-                        Some(b) => {
-                            owned = String::from_utf8_lossy(b).into_owned();
-                            owned.as_str()
-                        }
-                        None => return,
-                    },
-                };
-                for caps in re.captures_iter(s).flatten() {
-                    for n in names {
-                        if let Some(m) = caps.name(n) {
-                            out.push((n.clone(), m.as_str().as_bytes().to_vec()));
+                if let Some(s) = fancy_text(v) {
+                    for caps in re.captures_iter(&s).map_while(regex_result) {
+                        for n in names {
+                            if let Some(m) = caps.name(n) {
+                                out.push((n.clone(), m.as_str().as_bytes().to_vec()));
+                            }
                         }
                     }
                 }
@@ -243,7 +244,7 @@ impl RegexEngine {
             #[cfg(not(no_pcre2))]
             RegexEngine::Pcre(re) => {
                 if let Some(b) = v.as_bytes() {
-                    for caps in re.captures_iter(b).flatten() {
+                    for caps in re.captures_iter(b).map_while(regex_result) {
                         for n in names {
                             if let Some(m) = caps.name(n) {
                                 out.push((n.clone(), m.as_bytes().to_vec()));
@@ -254,6 +255,54 @@ impl RegexEngine {
             }
         }
     }
+}
+
+fn fancy_text(v: &Value) -> Option<Cow<'_, str>> {
+    v.as_str()
+        .map(Cow::Borrowed)
+        .or_else(|| v.as_bytes().map(String::from_utf8_lossy))
+}
+
+fn fancy_spans(re: &fancy_regex::Regex, v: &Value) -> Vec<(usize, usize)> {
+    let (Some(text), Some(bytes)) = (fancy_text(v), v.as_bytes()) else {
+        return Vec::new();
+    };
+    let matches = re.find_iter(&text).map_while(regex_result);
+    if matches!(text, Cow::Borrowed(_)) {
+        return matches.map(|m| (m.start(), m.end() - m.start())).collect();
+    }
+
+    // from_utf8_lossy emits one U+FFFD per invalid UTF-8 chunk. Endpoints are
+    // UTF-8 boundaries, so they cannot land inside the replacement. A match
+    // reported from a lookaround may move backward, so map endpoints separately.
+    let rewrites: Vec<_> = bytes
+        .utf8_chunks()
+        .scan((0, 0), |(source_end, expansion), chunk| {
+            let invalid = chunk.invalid().len();
+            *source_end += chunk.valid().len() + invalid;
+            if invalid == 0 {
+                Some(None)
+            } else {
+                *expansion += char::REPLACEMENT_CHARACTER.len_utf8() - invalid;
+                Some(Some((*source_end + *expansion, *expansion)))
+            }
+        })
+        .flatten()
+        .collect();
+    let source_offset = |offset| {
+        let completed = rewrites.partition_point(|&(end, _)| end <= offset);
+        let expansion = completed
+            .checked_sub(1)
+            .map_or(0, |index| rewrites[index].1);
+        offset - expansion
+    };
+
+    matches
+        .map(|m| {
+            let start = source_offset(m.start());
+            (start, source_offset(m.end()) - start)
+        })
+        .collect()
 }
 
 /// True if `pattern` contains a `\xNN` byte escape (an unescaped `\x`), which
@@ -1125,15 +1174,18 @@ impl Matcher {
         fullword: bool,
         wide: bool,
     ) -> Result<Self, String> {
-        // YARA-style `\xNN` byte escapes need byte semantics: in the regex crate's
-        // default Unicode mode `\xC6` is codepoint U+00C6 (UTF-8 `C3 86`) and `.`
-        // is a UTF-8 codepoint, so a byte pattern can't match a raw buffer. When a
-        // pattern carries byte escapes we compile it byte-wise (`(?-u)`), and feed
-        // the SAME effective pattern to atom extraction so the prefilter stays
-        // sound. (PCRE2 / fancy strip the prefix — see build_pcre / build_fancy.)
+        // The linear engine needs an explicit byte-mode prefix for YARA-style
+        // byte escapes. Each backend interprets the pattern it actually compiled.
         let effective = byte_mode_pattern(pattern);
-        let atoms = extract_regex_atoms(&effective);
         let engine = build_regex_engine(&effective, pref, pcre2, wide)?;
+        let atoms = match &engine {
+            RegexEngine::Linear(re) => linear_regex_atoms(re.as_str()),
+            RegexEngine::Fancy(re) => fancy_regex_atoms(re.as_str()),
+            // PCRE2's byte mode, extended mode, escapes and control flow can differ
+            // from Rust regex syntax. The wrapper exposes no required-literal proof.
+            #[cfg(not(no_pcre2))]
+            RegexEngine::Pcre(_) => Vec::new(),
+        };
         Ok(Matcher::Regex {
             engine,
             atoms,
@@ -1349,8 +1401,9 @@ impl Matcher {
         }
     }
 
-    /// Extract this matcher's named captures (the given `names`) from `v`,
-    /// appending `(group_name, bytes)` to `out`. No-op for non-regex matchers.
+    /// Append this regex's named captures as (group name, bytes). Fancy uses
+    /// the UTF-8 bytes of the decoded text, including replacement characters
+    /// for malformed source bytes. Linear and PCRE2 use source bytes directly.
     pub fn collect_captures(&self, v: &Value, names: &[String], out: &mut Vec<(String, Vec<u8>)>) {
         if let Matcher::Regex { engine, .. } = self {
             engine.collect_captures(v, names, out);
@@ -1688,172 +1741,97 @@ pub fn byte_test_eval_for_test(
     byte_test_eval(buf, num_bytes, op, value, offset, endian, bitmask)
 }
 
-/// Extract required-prefix literals from a regex to seed the MPM prefilter.
-/// Returns empty (= non-prefilterable, always-eval) when the pattern has no
-/// reliable required literal or any required prefix is shorter than 2 bytes
-/// (too noisy). Soundness: every match begins with one of these prefixes, so the
-/// literal is present as a substring of any matching buffer — the same technique
-/// the `regex` crate uses for its own prefilters.
-/// Works for **all three engines**: if the raw pattern won't parse with
-/// `regex-syntax` (lookaround/backreferences → fancy-regex/PCRE2), retry on a
-/// sound over-approximation (superset language, unsupported constructs
-/// neutralized). Required literals of a superset are required in the original, so
-/// the atoms stay sound. Empty = not literal-prefilterable (always-eval),
-/// whatever engine runs it.
-fn extract_regex_atoms(pattern: &str) -> Vec<Vec<u8>> {
-    let atoms = atoms_from(pattern);
-    if !atoms.is_empty() {
-        return atoms;
-    }
-    let over = overapproximate(pattern);
-    if over != pattern {
-        atoms_from(&over)
+fn linear_regex_atoms(pattern: &str) -> Vec<Vec<u8>> {
+    // The same syntax as the byte-regex backend, including patterns allowed to
+    // match invalid UTF-8.
+    regex_syntax::ParserBuilder::new()
+        .utf8(false)
+        .build()
+        .parse(pattern)
+        .map_or_else(|_| Vec::new(), |hir| regex_prefix_atoms(&hir))
+}
+
+fn fancy_regex_atoms(pattern: &str) -> Vec<Vec<u8>> {
+    let Ok(tree) = fancy_regex::Expr::parse_tree(pattern) else {
+        return Vec::new();
+    };
+    let Some(hir) = fancy_atom_hir(&tree.expr) else {
+        return Vec::new();
+    };
+    let atoms = regex_prefix_atoms(&hir);
+    // A projected U+FFFD need not occur in the source. Extraction can also
+    // truncate a multibyte literal, so require complete UTF-8 in each atom.
+    if atoms.iter().all(|atom| {
+        std::str::from_utf8(atom).is_ok_and(|text| !text.contains(char::REPLACEMENT_CHARACTER))
+    }) {
+        atoms
     } else {
         Vec::new()
     }
 }
 
-fn atoms_from(pattern: &str) -> Vec<Vec<u8>> {
+/// Lower the Fancy parser's AST to a superset language for prefix extraction.
+/// Unknown control flow, including an early successful exit, invalidates the
+/// proof. Preserve literal bytes only when Fancy parsed a case-sensitive literal.
+fn fancy_atom_hir(expr: &fancy_regex::Expr) -> Option<regex_syntax::hir::Hir> {
+    use fancy_regex::Expr;
+    use regex_syntax::hir::{Dot, Hir, Repetition};
+
+    Some(match expr {
+        Expr::Literal { val, casei: false } => Hir::literal(val.as_bytes()),
+        Expr::Empty | Expr::Assertion(_) | Expr::ContinueFromPreviousMatchEnd => Hir::empty(),
+        Expr::LookAround(child, _) => {
+            fancy_atom_hir(child)?;
+            Hir::empty()
+        }
+        Expr::Group(child) => fancy_atom_hir(child)?,
+        Expr::AtomicGroup(child) => fancy_atom_hir(child)?,
+        Expr::Concat(children) => {
+            Hir::concat(children.iter().map(fancy_atom_hir).collect::<Option<_>>()?)
+        }
+        Expr::Alt(children) => {
+            Hir::alternation(children.iter().map(fancy_atom_hir).collect::<Option<_>>()?)
+        }
+        Expr::Repeat {
+            child,
+            lo,
+            hi,
+            greedy,
+        } => Hir::repetition(Repetition {
+            min: u32::try_from(*lo).ok()?,
+            max: u32::try_from(*hi).ok(),
+            greedy: *greedy,
+            sub: Box::new(fancy_atom_hir(child)?),
+        }),
+        Expr::Any { .. } | Expr::Delegate { .. } => Hir::dot(Dot::AnyChar),
+        Expr::Literal { casei: true, .. }
+        | Expr::GeneralNewline { .. }
+        | Expr::Backref { .. }
+        | Expr::BackrefWithRelativeRecursionLevel { .. } => Hir::repetition(Repetition {
+            min: 0,
+            max: None,
+            greedy: true,
+            sub: Box::new(Hir::dot(Dot::AnyChar)),
+        }),
+        _ => return None,
+    })
+}
+
+/// All possible required prefixes, or an empty set when any alternative has
+/// no sufficiently long literal.
+fn regex_prefix_atoms(hir: &regex_syntax::hir::Hir) -> Vec<Vec<u8>> {
     use regex_syntax::hir::literal::{ExtractKind, Extractor};
-    // `utf8(false)` so byte-mode patterns (`(?-u)\xNN…`, which match invalid
-    // UTF-8) parse and yield byte literals; ASCII/Unicode patterns are unaffected.
-    let hir = match regex_syntax::ParserBuilder::new()
-        .utf8(false)
-        .build()
-        .parse(pattern)
-    {
-        Ok(h) => h,
-        Err(_) => return Vec::new(),
+
+    let mut extractor = Extractor::new();
+    extractor.kind(ExtractKind::Prefix);
+    let prefixes = extractor.extract(hir);
+    let Some(literals) = prefixes.literals() else {
+        return Vec::new();
     };
-    let mut ex = Extractor::new();
-    ex.kind(ExtractKind::Prefix);
-    let seq = ex.extract(&hir);
-    match seq.literals() {
-        Some(lits) if !lits.is_empty() => {
-            let mut out = Vec::with_capacity(lits.len());
-            for lit in lits {
-                let b = lit.as_bytes();
-                if b.len() < 2 {
-                    return Vec::new(); // a too-short required prefix → unreliable
-                }
-                out.push(b.to_vec());
-            }
-            out
-        }
-        _ => Vec::new(),
+    if literals.iter().any(|lit| lit.as_bytes().len() < 2) {
+        return Vec::new();
     }
-}
-
-/// Build a sound over-approximation (superset language) of a regex by
-/// neutralizing constructs `regex-syntax` can't parse: lookaround groups are
-/// removed (dropping a constraint), backreferences become `.*`, atomic groups
-/// become non-capturing, possessive quantifiers become greedy, and `\K` is
-/// dropped. Every transformation only *removes* constraints, so the result is a
-/// superset and its required literals remain required in the original.
-fn overapproximate(pattern: &str) -> String {
-    let b = pattern.as_bytes();
-    let mut out: Vec<u8> = Vec::with_capacity(b.len());
-    let mut i = 0;
-    let mut in_class = false;
-    while i < b.len() {
-        let c = b[i];
-        if c == b'\\' {
-            if i + 1 < b.len() {
-                let n = b[i + 1];
-                if !in_class && (b'1'..=b'9').contains(&n) {
-                    out.extend_from_slice(b".*"); // backreference -> superset
-                    i += 2;
-                    continue;
-                }
-                if n == b'K' {
-                    i += 2; // \K -> drop
-                    continue;
-                }
-                out.push(b'\\');
-                out.push(n);
-                i += 2;
-                continue;
-            }
-            out.push(b'\\');
-            i += 1;
-            continue;
-        }
-        if in_class {
-            out.push(c);
-            if c == b']' {
-                in_class = false;
-            }
-            i += 1;
-            continue;
-        }
-        if c == b'[' {
-            in_class = true;
-            out.push(b'[');
-            i += 1;
-            continue;
-        }
-        if c == b'(' && i + 1 < b.len() && b[i + 1] == b'?' {
-            let three = &b[i..(i + 3).min(b.len())];
-            let four = &b[i..(i + 4).min(b.len())];
-            if three == b"(?=" || three == b"(?!" || four == b"(?<=" || four == b"(?<!" {
-                i = skip_group(b, i); // remove the lookaround group
-                continue;
-            }
-            if three == b"(?>" {
-                out.extend_from_slice(b"(?:"); // atomic -> non-capturing
-                i += 3;
-                continue;
-            }
-            out.push(b'(');
-            i += 1;
-            continue;
-        }
-        if c == b'+' {
-            if let Some(&last) = out.last() {
-                if matches!(last, b'+' | b'*' | b'?' | b'}') {
-                    i += 1; // possessive -> greedy
-                    continue;
-                }
-            }
-        }
-        out.push(c);
-        i += 1;
-    }
-    String::from_utf8(out).unwrap_or_else(|_| pattern.to_string())
-}
-
-/// Index just past the ')' closing the group starting at `start` ('(').
-fn skip_group(b: &[u8], start: usize) -> usize {
-    let mut depth = 0i32;
-    let mut i = start;
-    let mut in_class = false;
-    while i < b.len() {
-        let c = b[i];
-        if c == b'\\' {
-            i += 2;
-            continue;
-        }
-        if in_class {
-            if c == b']' {
-                in_class = false;
-            }
-            i += 1;
-            continue;
-        }
-        match c {
-            b'[' => in_class = true,
-            b'(' => depth += 1,
-            b')' => {
-                depth -= 1;
-                if depth == 0 {
-                    return i + 1;
-                }
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    i
+    literals.iter().map(|lit| lit.as_bytes().to_vec()).collect()
 }
 
 /// Read up to 8 bytes as an unsigned integer in the given byte order.
@@ -1874,47 +1852,103 @@ fn read_uint(bytes: &[u8], endian: Endian) -> u64 {
     v
 }
 
-/// Match an ordered content chain over one buffer, anchoring each literal step
-/// relative to the previous match (Suricata `distance`/`within`) with absolute
-/// `offset`/`depth` on the first step; `byte_jump` steps reposition the cursor.
+/// Advance the set of reachable cursors one step at a time. The remaining steps
+/// depend only on the cursor, so paths that reach the same position share work.
 fn chain_match(hay: &[u8], steps: &[ChainStep]) -> bool {
-    let mut cursor = 0usize; // just past the previous match / current anchor
-    for (i, step) in steps.iter().enumerate() {
+    let mut cursors = vec![0];
+    let mut next = Vec::new();
+    let mut lower_hay = None;
+    for (index, step) in steps.iter().enumerate() {
         match step {
             ChainStep::Content(c) => {
-                let start = if i == 0 {
-                    c.offset.unwrap_or(0)
-                } else {
-                    (cursor as i64 + c.distance.unwrap_or(0)).max(0) as usize
+                // The earliest cursor suffices if the following step ignores
+                // the cursor or has an unbounded search starting from it.
+                let first_only = match steps.get(index + 1) {
+                    None => true,
+                    Some(ChainStep::Content(next)) => next.within.is_none(),
+                    Some(ChainStep::ByteJump(next)) => !next.relative,
                 };
-                let region_end = if i == 0 {
-                    c.depth.map(|d| d.min(hay.len())).unwrap_or(hay.len())
+                let search_hay = if c.nocase {
+                    lower_hay.get_or_insert_with(|| lower(hay)).as_slice()
                 } else {
-                    c.within
-                        .map(|w| (start + w).min(hay.len()))
-                        .unwrap_or(hay.len())
+                    hay
                 };
-                if start > region_end {
-                    return false;
-                }
-                let region = &hay[..region_end];
-                let pos = if c.nocase {
-                    find_nocase(region, &c.needle, start)
+                let needle = if c.nocase {
+                    Cow::Owned(lower(&c.needle))
                 } else {
-                    find_cs(region, &c.needle, start)
+                    Cow::Borrowed(c.needle.as_slice())
                 };
-                match pos {
-                    Some(p) => cursor = p + c.needle.len(),
-                    None => return false,
+                let finder = memchr::memmem::Finder::new(&needle);
+                let mut windows = cursors
+                    .iter()
+                    .filter_map(|&cursor| chain_start_window(hay.len(), c, cursor, index == 0))
+                    .peekable();
+
+                // Windows list allowed starts, after accounting for needle length.
+                // They are ordered by both ends, so merging overlaps cannot admit
+                // a match that only fits by crossing between two search windows.
+                'windows: while let Some((mut start, mut last_start)) = windows.next() {
+                    while let Some(&(following_start, following_end)) = windows.peek() {
+                        if following_start > last_start.saturating_add(1) {
+                            break;
+                        }
+                        last_start = following_end;
+                        windows.next();
+                    }
+                    while start <= last_start {
+                        let region_end = last_start + needle.len();
+                        let Some(offset) = finder.find(&search_hay[start..region_end]) else {
+                            break;
+                        };
+                        let pos = start + offset;
+                        next.push(pos + needle.len());
+                        if first_only {
+                            break 'windows;
+                        }
+                        start = pos + 1; // keep overlapping occurrences
+                    }
                 }
             }
-            ChainStep::ByteJump(bj) => match byte_jump_eval(hay, bj, cursor) {
-                Some(nc) => cursor = nc,
-                None => return false,
-            },
+            ChainStep::ByteJump(jump) => {
+                if jump.relative {
+                    next.extend(
+                        cursors
+                            .iter()
+                            .filter_map(|&pos| byte_jump_eval(hay, jump, pos)),
+                    );
+                    next.sort_unstable();
+                    next.dedup();
+                } else if let Some(pos) = byte_jump_eval(hay, jump, 0) {
+                    next.push(pos); // independent of the incoming cursor
+                }
+            }
         }
+        if next.is_empty() {
+            return false;
+        }
+        std::mem::swap(&mut cursors, &mut next);
+        next.clear();
     }
     true
+}
+
+/// Inclusive range of starting positions at which the entire literal can fit.
+fn chain_start_window(
+    hay_len: usize,
+    step: &ContentStep,
+    cursor: usize,
+    first: bool,
+) -> Option<(usize, usize)> {
+    let (start, end) = if first {
+        (step.offset.unwrap_or(0), step.depth.unwrap_or(hay_len))
+    } else {
+        let relative = cursor as i128 + i128::from(step.distance.unwrap_or(0));
+        let start = usize::try_from(relative.max(0)).ok()?;
+        let end = step.within.map_or(hay_len, |w| start.saturating_add(w));
+        (start, end)
+    };
+    let last_start = end.min(hay_len).checked_sub(step.needle.len())?;
+    (start <= last_start).then_some((start, last_start))
 }
 
 /// Evaluate a `byte_jump` step against `hay` at the current `cursor`, returning
@@ -1971,11 +2005,12 @@ fn extract_balanced(
     if open.is_empty() || close.is_empty() || hay.is_empty() {
         return spans;
     }
+    let report_caps = MATCHER_DIAGNOSTICS.with(|counts| counts.get().is_some());
 
     // open == close: no nesting; pair occurrences sequentially.
     if open == close {
         let mut i = 0;
-        while spans.len() < max_spans {
+        while report_caps || spans.len() < max_spans {
             let a = match memchr::memmem::find(&hay[i..], open) {
                 Some(p) => i + p,
                 None => break,
@@ -1988,16 +2023,19 @@ fn extract_balanced(
                 Some(p) => bstart + p,
                 None => break,
             };
-            record_balanced_span(
+            if !record_balanced_span(
                 hay,
                 a,
                 b,
                 open,
                 close,
                 include_delims,
+                max_spans,
                 max_span_len,
                 &mut spans,
-            );
+            ) {
+                break;
+            }
             i = b + close.len();
         }
         return spans;
@@ -2007,11 +2045,12 @@ fn extract_balanced(
     let mut i = 0;
     let mut stack: Vec<usize> = Vec::new();
     while i < hay.len() {
-        if spans.len() >= max_spans {
+        if spans.len() >= max_spans && !report_caps {
             break;
         }
         if hay[i..].starts_with(open) {
             if stack.len() >= max_depth {
+                record_matcher_issue(|counts| &mut counts.balanced_extracts_capped);
                 break; // depth cap — stop rather than grow unbounded
             }
             stack.push(i);
@@ -2020,18 +2059,20 @@ fn extract_balanced(
         }
         if hay[i..].starts_with(close) {
             if let Some(astart) = stack.pop() {
-                if stack.is_empty() {
-                    // a complete top-level group closed
-                    record_balanced_span(
+                if stack.is_empty()
+                    && !record_balanced_span(
                         hay,
                         astart,
                         i,
                         open,
                         close,
                         include_delims,
+                        max_spans,
                         max_span_len,
                         &mut spans,
-                    );
+                    )
+                {
+                    break;
                 }
             }
             i += close.len();
@@ -2043,7 +2084,7 @@ fn extract_balanced(
 }
 
 /// Record one balanced span `[astart, bstart]` (open at `astart`, close at
-/// `bstart`) into `spans`, honouring `include_delims` and the per-span length cap.
+/// `bstart`) into `spans`. Return false when all further spans exceed the count cap.
 #[allow(clippy::too_many_arguments)]
 fn record_balanced_span(
     hay: &[u8],
@@ -2052,48 +2093,28 @@ fn record_balanced_span(
     open: &[u8],
     close: &[u8],
     include_delims: bool,
+    max_spans: usize,
     max_span_len: usize,
     spans: &mut Vec<Vec<u8>>,
-) {
+) -> bool {
     let (s, e) = if include_delims {
         (astart, bstart + close.len())
     } else {
         (astart + open.len(), bstart)
     };
-    if e >= s && e - s <= max_span_len {
-        spans.push(hay[s..e].to_vec());
+    if e < s {
+        return true;
     }
-}
-
-/// Single-pattern positional search (the SPM stage, after the MPM prefilter):
-/// first index of `needle` in `hay[start..]` (case-sensitive), absolute.
-/// Uses `memchr::memmem` — a SIMD Two-Way/Boyer-Moore-class searcher (the modern
-/// equivalent of Snort/Suricata's Boyer-Moore SPM).
-fn find_cs(hay: &[u8], needle: &[u8], start: usize) -> Option<usize> {
-    if start > hay.len() {
-        return None;
+    if e - s > max_span_len {
+        record_matcher_issue(|counts| &mut counts.balanced_extracts_capped);
+        return true;
     }
-    if needle.is_empty() {
-        return Some(start);
+    if spans.len() == max_spans {
+        record_matcher_issue(|counts| &mut counts.balanced_extracts_capped);
+        return false;
     }
-    memchr::memmem::find(&hay[start..], needle).map(|p| start + p)
-}
-
-/// SPM positional search, ASCII case-insensitive (lowercased haystack + needle,
-/// then `memmem`).
-fn find_nocase(hay: &[u8], needle: &[u8], start: usize) -> Option<usize> {
-    if start > hay.len() {
-        return None;
-    }
-    if needle.is_empty() {
-        return Some(start);
-    }
-    let region: Vec<u8> = hay[start..]
-        .iter()
-        .map(|b| b.to_ascii_lowercase())
-        .collect();
-    let nl: Vec<u8> = needle.iter().map(|b| b.to_ascii_lowercase()).collect();
-    memchr::memmem::find(&region, &nl).map(|p| start + p)
+    spans.push(hay[s..e].to_vec());
+    true
 }
 
 /// Lowercase a byte slice (ASCII fold) — for a one-shot nocase haystack/needle.

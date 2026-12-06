@@ -24,7 +24,10 @@ enum MpmKind {
     /// Aho-corasick enumeration (sound), driven by an [`MpmStrategy`].
     Aho(AhoMpm),
     #[cfg(feature = "vectorscan")]
-    Vectorscan(vectorscan_rs::BlockDatabase),
+    Vectorscan {
+        database: vectorscan_rs::BlockDatabase,
+        atom_count: usize,
+    },
 }
 
 /// The pure-Rust aho-corasick MPM and its enumeration strategy.
@@ -107,25 +110,58 @@ impl Mpm {
                 }
             }
             #[cfg(feature = "vectorscan")]
-            MpmKind::Vectorscan(db) => {
-                // Best-effort: the sound default is aho-corasick. On a scanner
-                // error we simply report nothing for that buffer.
-                if let Ok(mut scanner) = db.create_scanner() {
+            MpmKind::Vectorscan {
+                database,
+                atom_count,
+            } => {
+                if buffers.is_empty() {
+                    return;
+                }
+                with_candidate_fallback(*atom_count, hit, |hit| {
+                    let mut scanner = database.create_scanner().map_err(|_| ())?;
                     for buf in buffers {
-                        let mut keep_going = true;
-                        let _ = scanner.scan(buf, |id, _from, _to, _flags| {
-                            if hit(id as usize) {
-                                vectorscan_rs::Scan::Continue
-                            } else {
-                                keep_going = false;
-                                vectorscan_rs::Scan::Terminate
-                            }
-                        });
-                        if !keep_going {
-                            return;
+                        // The native block API takes a 32-bit input length.
+                        if u32::try_from(buf.len()).is_err() {
+                            return Err(());
+                        }
+                        let result = scanner
+                            .scan(buf, |id, _from, _to, _flags| {
+                                if hit(id as usize) {
+                                    vectorscan_rs::Scan::Continue
+                                } else {
+                                    vectorscan_rs::Scan::Terminate
+                                }
+                            })
+                            .map_err(|_| ())?;
+                        if matches!(result, vectorscan_rs::Scan::Terminate) {
+                            break;
                         }
                     }
-                }
+                    Ok(())
+                });
+            }
+        }
+    }
+}
+
+/// If the prefilter could not scan the input, admit every atom for exact
+/// verification. A caller-requested early stop needs no fallback.
+#[cfg(any(feature = "vectorscan", test))]
+fn with_candidate_fallback(
+    atom_count: usize,
+    hit: &mut dyn FnMut(usize) -> bool,
+    scan: impl FnOnce(&mut dyn FnMut(usize) -> bool) -> Result<(), ()>,
+) {
+    let mut stopped = false;
+    let result = scan(&mut |id| {
+        let more = hit(id);
+        stopped |= !more;
+        more
+    });
+    if result.is_err() && !stopped {
+        for id in 0..atom_count {
+            if !hit(id) {
+                break;
             }
         }
     }
@@ -223,7 +259,7 @@ fn build_vectorscan(atoms: &[Vec<u8>]) -> Result<MpmKind, String> {
         .map(|(i, a)| Pattern::new(regex_escape_bytes(a), Flag::SINGLEMATCH, Some(i as u32)))
         .collect();
     BlockDatabase::new(patterns)
-        .map(MpmKind::Vectorscan)
+        .map(|database| MpmKind::Vectorscan { database, atom_count: atoms.len() })
         .map_err(|e| {
             format!("vectorscan MPM build failed (e.g. an atom with a NUL byte is unsupported — use the default aho-corasick backend): {e:?}")
         })
@@ -270,6 +306,37 @@ fn regex_escape_bytes(atom: &[u8]) -> Vec<u8> {
 mod tests {
     use super::*;
     use std::collections::BTreeSet;
+
+    #[test]
+    fn backend_failure_admits_all_atoms_unless_the_caller_stopped() {
+        let mut hits = BTreeSet::new();
+        with_candidate_fallback(
+            3,
+            &mut |id| {
+                hits.insert(id);
+                true
+            },
+            |hit| {
+                hit(1);
+                Err(())
+            },
+        );
+        assert_eq!(hits, BTreeSet::from([0, 1, 2]));
+
+        let mut hits = Vec::new();
+        with_candidate_fallback(
+            3,
+            &mut |id| {
+                hits.push(id);
+                false
+            },
+            |hit| {
+                assert!(!hit(1));
+                Err(())
+            },
+        );
+        assert_eq!(hits, [1]);
+    }
 
     /// The full set of pattern ids reported as candidates by `strategy` over one
     /// buffer (no early-exit, so this is the complete candidacy set).

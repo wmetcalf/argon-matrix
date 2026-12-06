@@ -27,18 +27,15 @@
 //! *errors*, the backend falls back to its full id window rather than returning an
 //! under-selecting (and therefore unsound) empty set.
 //!
-//! No result is silently capped: the candidacy backends return EVERY candidate
-//! (`MongoBackend`/`PostgresBackend` stream the full cursor; `OpenSearchBackend`
-//! paginates with `search_after`), and the **native** backends
-//! (`SqliteBackend`/`PostgresNativeBackend`) don't cap their authoritative
-//! `detections()` or full-window `all_ids()` either. An (unordered) `LIMIT`/`size`
-//! cap would drop true matches; egress on a broad rule is the inherent pushdown
-//! ceiling, not a correctness shortcut.
+//! Page size controls the round trip, while broad candidacy can require fetching
+//! the entire corpus. For complete OpenSearch scans that surface incomplete
+//! results as errors, use `OpenSearchBackend::scan_bounded`. The legacy corpus
+//! interface cannot report transport failures.
 
 #[cfg(feature = "mongo-live")]
 pub use self::mongo::{MongoBackend, MongoCorrelationBackend, MongoEventStream};
 #[cfg(feature = "os-live")]
-pub use self::opensearch::{OpenSearchBackend, OpenSearchCorrelationBackend};
+pub use self::opensearch::{OpenSearchBackend, OpenSearchCorrelationBackend, OpenSearchScanError};
 #[cfg(feature = "pg-live")]
 pub use self::postgres_backend::{
     PostgresBackend, PostgresCorrelationBackend, PostgresEventStream, PostgresNativeBackend,
@@ -179,12 +176,24 @@ mod mongo {
 
     impl crate::scanner::EventStream for MongoEventStream {
         fn next_event(&mut self) -> Option<Document> {
-            // Skip rows that error mid-stream rather than aborting the whole scan
-            // (`flatten` keeps only the `Ok` documents).
-            self.cursor.by_ref().flatten().next().map(|bson| {
-                let json = Bson::Document(bson).into_relaxed_extjson();
-                Document::from_json(&json)
-            })
+            // Preserve the legacy best-effort interface.
+            loop {
+                if let Ok(document) = self.try_next_event() {
+                    return document;
+                }
+            }
+        }
+
+        fn try_next_event(&mut self) -> Result<Option<Document>, String> {
+            self.cursor
+                .next()
+                .transpose()
+                .map(|result| {
+                    result.map(|bson| {
+                        Document::from_json(&Bson::Document(bson).into_relaxed_extjson())
+                    })
+                })
+                .map_err(|_| "MongoDB cursor read failed".to_string())
         }
     }
 
@@ -546,12 +555,14 @@ mod postgres_backend {
     /// `FETCH FORWARD n`, so the client holds only one batch at a time (bounded
     /// memory) rather than the whole ordered result set. The cursor is `CLOSE`d on
     /// drop. `WITH HOLD` keeps it valid across the implicit per-`FETCH` transaction.
+    /// Use [`RuleSet::try_scan_stream`] to distinguish a cursor failure from exhaustion.
     pub struct PostgresEventStream {
         client: Client,
         cursor: String,
         batch: i64,
         buf: std::vec::IntoIter<Document>,
         done: bool,
+        failure: Option<String>,
     }
 
     impl PostgresEventStream {
@@ -578,13 +589,14 @@ mod postgres_backend {
                 batch: 1024,
                 buf: Vec::new().into_iter(),
                 done: false,
+                failure: None,
             })
         }
 
         /// Rows fetched from the server per round trip (default 1024). Larger = fewer
         /// round trips, more client memory per batch.
         pub fn batch_size(mut self, n: usize) -> Self {
-            self.batch = n.max(1) as i64;
+            self.batch = i64::try_from(n.max(1)).unwrap_or(i64::MAX);
             self
         }
 
@@ -598,10 +610,10 @@ mod postgres_backend {
             let docs: Vec<Document> = rows
                 .iter()
                 .map(|row| {
-                    let json: serde_json::Value = row.get(0);
-                    Document::from_json(&json)
+                    let json: serde_json::Value = row.try_get(0)?;
+                    Ok(Document::from_json(&json))
                 })
-                .collect();
+                .collect::<Result<_, postgres::Error>>()?;
             self.buf = docs.into_iter();
             Ok(())
         }
@@ -609,14 +621,25 @@ mod postgres_backend {
 
     impl crate::scanner::EventStream for PostgresEventStream {
         fn next_event(&mut self) -> Option<Document> {
-            loop {
-                if let Some(d) = self.buf.next() {
-                    return Some(d);
-                }
-                if self.done || self.fill().is_err() {
-                    return None;
-                }
+            self.try_next_event().ok().flatten()
+        }
+
+        fn try_next_event(&mut self) -> Result<Option<Document>, String> {
+            if let Some(error) = &self.failure {
+                return Err(error.clone());
             }
+            if let Some(doc) = self.buf.next() {
+                return Ok(Some(doc));
+            }
+            if self.done {
+                return Ok(None);
+            }
+            if let Err(error) = self.fill() {
+                let message = format!("PostgreSQL cursor fetch failed: {error}");
+                self.failure = Some(message.clone());
+                return Err(message);
+            }
+            Ok(self.buf.next())
         }
     }
 
@@ -1011,30 +1034,240 @@ mod postgres_backend {
 }
 
 // ---------------------------------------------------------------------------
-// OpenSearch / Elasticsearch — blocking HTTP via ureq
+// OpenSearch / Elasticsearch — blocking HTTP via reqwest
 // ---------------------------------------------------------------------------
 #[cfg(feature = "os-live")]
 mod opensearch {
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::BTreeSet;
+    use std::ops::Range;
+    use std::time::Duration;
 
     use serde_json::{json, Value};
 
     use crate::model::{Document, Selector};
-    use crate::rule::RulePrefilterIr;
-    use crate::scanner::{EventBatch, EventStream};
+    use crate::rule::{Detection, RulePrefilterIr};
+    use crate::scanner::{EventBatch, EventStream, RuleSet};
     use crate::store::{
-        normalize_event, presence_candidacy, windowed_candidacy, CandidateKeys, CorpusBackend,
-        CorrelationBackend, CorrelationIr, FieldMapping, OpenSearchEmitter, WindowCount,
+        json_scalar_string, normalize_event, presence_candidacy, CandidateKeys, CorpusBackend,
+        CorrelationBackend, CorrelationIr, FieldMapping, OpenSearchEmitter,
     };
 
-    /// A live OpenSearch/Elasticsearch index queried over HTTP. Keys on the
-    /// document `_id`; `_source` is converted to a argon-matrix [`Document`].
+    /// A live OpenSearch index queried over HTTP. Use [`Self::scan_bounded`]
+    /// for complete scans. The legacy [`CorpusBackend`] interface is best-effort.
     pub struct OpenSearchBackend {
         base: String,
         index: String,
         emitter: OpenSearchEmitter,
         client: reqwest::blocking::Client,
         size: usize,
+        pit_tiebreaker: Option<String>,
+    }
+
+    /// Why an OpenSearch bounded scan could not return complete detections.
+    #[derive(Debug, thiserror::Error)]
+    pub enum OpenSearchScanError {
+        #[error("OpenSearch bounded scan requires a timestamp field, start < end, and a nonzero page size")]
+        InvalidWindow,
+        #[error("OpenSearch bounded scan requires a nonempty PIT tiebreaker field")]
+        InvalidTiebreaker,
+        #[error("OpenSearch bounded document scan does not support stateful rule {0}")]
+        StatefulRule(String),
+        #[error("OpenSearch bounded document scan does not support enrichment rule {0}")]
+        EnrichmentRule(String),
+        #[error("OpenSearch scan incomplete ({stage}): {reason}")]
+        Incomplete { stage: &'static str, reason: String },
+    }
+
+    const PIT_KEEP_ALIVE: &str = "2m";
+
+    fn incomplete(stage: &'static str, reason: impl Into<String>) -> OpenSearchScanError {
+        OpenSearchScanError::Incomplete {
+            stage,
+            reason: reason.into(),
+        }
+    }
+
+    fn request_json(
+        stage: &'static str,
+        request: reqwest::blocking::RequestBuilder,
+    ) -> Result<Value, OpenSearchScanError> {
+        request
+            .timeout(Duration::from_secs(60))
+            .send()
+            .and_then(|response| response.error_for_status())
+            .and_then(|response| response.json())
+            .map_err(|error| incomplete(stage, error.without_url().to_string()))
+    }
+
+    fn complete_shards(stage: &'static str, response: &Value) -> Result<u64, OpenSearchScanError> {
+        let shards = &response["_shards"];
+        let total = shards["total"]
+            .as_u64()
+            .filter(|&count| count != 0)
+            .ok_or_else(|| incomplete(stage, "missing shard coverage"))?;
+        if shards["successful"].as_u64() != Some(total) || shards["failed"].as_u64() != Some(0) {
+            return Err(incomplete(stage, "one or more shards did not complete"));
+        }
+        if let Some(clusters) = response.get("_clusters") {
+            let all_succeeded = clusters["total"]
+                .as_u64()
+                .is_some_and(|n| clusters["successful"].as_u64() == Some(n));
+            if !all_succeeded {
+                return Err(incomplete(stage, "one or more clusters did not complete"));
+            }
+        }
+        Ok(total)
+    }
+
+    fn complete_search(stage: &'static str, response: &Value) -> Result<u64, OpenSearchScanError> {
+        let shards = complete_shards(stage, response)?;
+        if response["timed_out"].as_bool() != Some(false) {
+            return Err(incomplete(
+                stage,
+                "search timed out or omitted timeout status",
+            ));
+        }
+        if response
+            .get("terminated_early")
+            .is_some_and(|value| value.as_bool() != Some(false))
+        {
+            return Err(incomplete(
+                stage,
+                "search terminated early or omitted completion status",
+            ));
+        }
+        Ok(shards)
+    }
+
+    /// Track the proof of a complete search_after traversal before exposing results.
+    #[derive(Default)]
+    struct HitPager {
+        cursor: Option<Vec<Value>>,
+        shards: Option<u64>,
+        expected: Option<u64>,
+        examined: u64,
+    }
+
+    impl HitPager {
+        fn body(&self, size: usize, sort: &Value, query: &Value) -> Value {
+            let mut body = json!({
+                "_source": true,
+                "size": size,
+                "track_total_hits": self.expected.is_none(),
+                "query": query,
+                "sort": sort,
+            });
+            if let Some(after) = &self.cursor {
+                body["search_after"] = json!(after);
+            }
+            body
+        }
+
+        fn visit(
+            &mut self,
+            stage: &'static str,
+            size: usize,
+            sort_fields: usize,
+            response: &Value,
+            mut visit: impl FnMut(&Value) -> Result<(), OpenSearchScanError>,
+        ) -> Result<bool, OpenSearchScanError> {
+            let shards = complete_search(stage, response)?;
+            if *self.shards.get_or_insert(shards) != shards {
+                return Err(incomplete(stage, "shard count changed"));
+            }
+            let hits = &response["hits"];
+            let total = match self.expected {
+                Some(total) => total,
+                None => {
+                    let count = hits["total"]["value"]
+                        .as_u64()
+                        .filter(|_| hits["total"]["relation"] == "eq")
+                        .ok_or_else(|| incomplete(stage, "missing exact hit count"))?;
+                    self.expected = Some(count);
+                    count
+                }
+            };
+            let hits = hits["hits"]
+                .as_array()
+                .ok_or_else(|| incomplete(stage, "malformed hits"))?;
+            self.examined += hits.len() as u64;
+            if hits.len() > size
+                || self.examined > total
+                || (self.examined < total && hits.len() < size)
+            {
+                return Err(incomplete(
+                    stage,
+                    format!(
+                        "read {} of {total} expected hits with page size {size}",
+                        self.examined
+                    ),
+                ));
+            }
+
+            let mut after = self.cursor.as_deref();
+            for hit in hits {
+                let sort = hit["sort"]
+                    .as_array()
+                    .map(Vec::as_slice)
+                    .filter(|values| values.len() == sort_fields)
+                    .filter(|values| {
+                        compare_sort_keys(values, values) == Some(std::cmp::Ordering::Equal)
+                    })
+                    .ok_or_else(|| incomplete(stage, "malformed sort cursor"))?;
+                if after.is_some_and(|previous| {
+                    compare_sort_keys(previous, sort) != Some(std::cmp::Ordering::Less)
+                }) {
+                    return Err(incomplete(stage, "sort cursor did not advance uniquely"));
+                }
+                after = Some(sort);
+                let source = &hit["_source"];
+                if !source.is_object() {
+                    return Err(incomplete(stage, "hit has no document source"));
+                }
+                visit(source)?;
+            }
+            self.cursor = after.map(<[Value]>::to_vec);
+            Ok(self.examined == total)
+        }
+    }
+
+    fn compare_sort_keys(left: &[Value], right: &[Value]) -> Option<std::cmp::Ordering> {
+        use std::cmp::Ordering;
+
+        let (left, right, timestamp) = match (left, right) {
+            ([a, left @ ..], [b, right @ ..]) if left.len() == 2 && right.len() == 2 => {
+                (left, right, compare_sort_timestamp(a, b)?)
+            }
+            ([_, _], [_, _]) => (left, right, Ordering::Equal),
+            _ => return None,
+        };
+        let left = (left[0].as_str()?, left[1].as_str()?);
+        let right = (right[0].as_str()?, right[1].as_str()?);
+        Some(timestamp.then_with(|| left.cmp(&right)))
+    }
+
+    fn compare_sort_timestamp(left: &Value, right: &Value) -> Option<std::cmp::Ordering> {
+        use std::cmp::Ordering;
+
+        match (left, right) {
+            (Value::Null, Value::Null) => Some(Ordering::Equal),
+            (Value::Null, Value::String(_) | Value::Number(_)) => Some(Ordering::Greater),
+            (Value::String(_) | Value::Number(_), Value::Null) => Some(Ordering::Less),
+            (Value::String(a), Value::String(b)) => Some(a.cmp(b)),
+            (Value::Number(a), Value::Number(b)) => {
+                // Preserve the exact order of integer timestamp values.
+                let integer = |n: &serde_json::Number| {
+                    n.as_i64()
+                        .map(i128::from)
+                        .or_else(|| n.as_u64().map(i128::from))
+                };
+                match (integer(a), integer(b)) {
+                    (Some(a), Some(b)) => Some(a.cmp(&b)),
+                    _ => a.as_f64()?.partial_cmp(&b.as_f64()?),
+                }
+            }
+            _ => None,
+        }
     }
 
     impl OpenSearchBackend {
@@ -1051,6 +1284,7 @@ mod opensearch {
                 emitter: OpenSearchEmitter::new(mapping),
                 client: reqwest::blocking::Client::new(),
                 size: 10_000,
+                pit_tiebreaker: None,
             }
         }
 
@@ -1062,6 +1296,135 @@ mod opensearch {
         pub fn with_size(mut self, size: usize) -> Self {
             self.size = size;
             self
+        }
+
+        /// Set the required tiebreaker for bounded scans. Use a single-valued,
+        /// always-present keyword sort field with doc values and values unique
+        /// within each index.
+        pub fn with_pit_tiebreaker(mut self, field: impl Into<String>) -> Self {
+            self.pit_tiebreaker = Some(field.into());
+            self
+        }
+
+        /// Evaluate stateless rules over a point-in-time snapshot. `timestamp_field`
+        /// is a searchable root date field. `window` is half-open and uses epoch
+        /// milliseconds. Only documents with a searchable timestamp within it qualify.
+        /// Rules requiring external enrichment are rejected before opening the PIT.
+        ///
+        /// Requires OpenSearch 2.4+, access to document `_source`, and a unique sort
+        /// key within each index (see [`Self::with_pit_tiebreaker`]). Mappings used to
+        /// prefilter must faithfully represent the source value. Stored source and
+        /// security filters define the fields visible to the matcher.
+        pub fn scan_bounded(
+            &self,
+            rules: &RuleSet,
+            timestamp_field: &str,
+            window: Range<i64>,
+        ) -> Result<Vec<Detection>, OpenSearchScanError> {
+            if timestamp_field.trim().is_empty() || window.is_empty() || self.size == 0 {
+                return Err(OpenSearchScanError::InvalidWindow);
+            }
+            let tiebreaker = self
+                .pit_tiebreaker
+                .as_deref()
+                .filter(|field| !field.trim().is_empty())
+                .ok_or(OpenSearchScanError::InvalidTiebreaker)?;
+            if let Some(rule) = rules.rules().iter().find(|rule| rule.is_correlated()) {
+                return Err(OpenSearchScanError::StatefulRule(rule.id.clone()));
+            }
+            if let Some(rule) = rules.rules().iter().find(|rule| rule.enrich.is_some()) {
+                return Err(OpenSearchScanError::EnrichmentRule(rule.id.clone()));
+            }
+            if rules.rules().is_empty() {
+                return Ok(Vec::new());
+            }
+
+            let mut filters = vec![json!({"range": {timestamp_field: {
+                "gte": window.start, "lt": window.end, "format": "epoch_millis"
+            }}})];
+            let irs: Option<Vec<_>> = rules
+                .rules()
+                .iter()
+                .map(|rule| rule.prefilter_ir())
+                .collect();
+            if let Some(query) = irs.and_then(|irs| self.emitter.source_query_union(irs.iter())) {
+                filters.push(query);
+            }
+            let query = json!({"bool": {"filter": filters}});
+            let opened = request_json(
+                "open snapshot",
+                self.client
+                    .post(format!(
+                        "{}/{}/_search/point_in_time",
+                        self.base, self.index
+                    ))
+                    .query(&[
+                        ("keep_alive", PIT_KEEP_ALIVE),
+                        ("allow_partial_pit_creation", "false"),
+                        ("allow_no_indices", "false"),
+                        ("ignore_unavailable", "false"),
+                    ]),
+            )?;
+            let mut pit_id = opened["pit_id"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .ok_or_else(|| incomplete("open snapshot", "missing PIT ID"))?
+                .to_owned();
+            let result = complete_shards("open snapshot", &opened)
+                .and_then(|shards| self.scan_pit(rules, &query, &mut pit_id, shards, tiebreaker));
+            // The short keep-alive releases the PIT if the cleanup request cannot reach it.
+            let _ = self
+                .client
+                .delete(format!("{}/_search/point_in_time", self.base))
+                .json(&json!({"pit_id": [pit_id]}))
+                .timeout(Duration::from_secs(5))
+                .send();
+            result
+        }
+
+        fn scan_pit(
+            &self,
+            rules: &RuleSet,
+            query: &Value,
+            pit_id: &mut String,
+            shards: u64,
+            tiebreaker: &str,
+        ) -> Result<Vec<Detection>, OpenSearchScanError> {
+            let mut detections = Vec::new();
+            let mut pager = HitPager {
+                shards: Some(shards),
+                ..HitPager::default()
+            };
+            let sort = json!([{"_index":"asc"}, {tiebreaker:"asc"}]);
+            loop {
+                let mut body = pager.body(self.size, &sort, query);
+                body["pit"] = json!({"id": pit_id, "keep_alive": PIT_KEEP_ALIVE});
+                let response = request_json(
+                    "read page",
+                    self.client
+                        .post(format!("{}/_search", self.base))
+                        .query(&[("allow_partial_search_results", "false")])
+                        .json(&body),
+                )?;
+                if let Some(id) = response["pit_id"].as_str().filter(|id| !id.is_empty()) {
+                    pit_id.replace_range(.., id);
+                }
+                let done = pager.visit("read page", self.size, 2, &response, |source| {
+                    let (matches, diagnostics) =
+                        rules.scan_with_diagnostics(&Document::from_json(source));
+                    if diagnostics.any_capped() {
+                        return Err(incomplete(
+                            "evaluate document",
+                            format!("matcher did not finish: {diagnostics:?}"),
+                        ));
+                    }
+                    detections.extend(matches);
+                    Ok(())
+                })?;
+                if done {
+                    return Ok(detections);
+                }
+            }
         }
 
         /// The concrete indices to query. A pattern (`*` or `,`) is expanded via
@@ -1163,14 +1526,10 @@ mod opensearch {
             if irs.is_empty() {
                 return Vec::new();
             }
-            // A rule this backend can't express → full window (see MongoBackend).
-            if irs.iter().any(|ir| self.emitter.query(ir).is_none()) {
+            // Source evaluation can see values such as null that are absent from the index.
+            let Some(query) = self.emitter.source_query_union(irs.iter().copied()) else {
                 return self.all_ids();
-            }
-            let query = self
-                .emitter
-                .query_union(irs.iter().copied())
-                .unwrap_or_else(|| json!({"match_all": {}}));
+            };
             self.hit_ids(query).unwrap_or_else(|| self.all_ids())
         }
 
@@ -1217,21 +1576,11 @@ mod opensearch {
         ts_path: String,
     }
 
-    /// Correlation [`CorrelationBackend`](crate::store::CorrelationBackend) over
-    /// OpenSearch/Elasticsearch. Candidacy is a `composite` aggregation over the join
-    /// field for docs matching the rule's atoms, paginated by `after_key` so the key
-    /// set is uncapped/recall-complete. **Window-count lower bounds ARE pushed** as a
-    /// per-key `doc_count >= min` filter on that aggregation: ES has no per-event
-    /// sliding `RANGE`, but ≥N-within-a-window implies ≥N-total, so the total count is
-    /// a recall-complete tightening (exact when unwindowed; the engine confirms the
-    /// actual window). `stream` pulls the candidate keys' events via `search_after`,
-    /// ts-sorted, normalized + merged.
-    ///
-    /// **Array join keys fan out inherently** — no special handling: a multivalued
-    /// field produces one composite-agg bucket per element (candidacy) and a `terms`
-    /// query matches a doc when ANY element is a candidate (stream), then
-    /// `normalize_event` fans the streamed doc per element. The join field must be a
-    /// `keyword`/numeric (aggregatable) mapping, as for a scalar key.
+    /// Correlation backend over stable OpenSearch or Elasticsearch sources.
+    /// A paginated composite aggregation identifies keys with a candidate event.
+    /// Replay checks every page and locally sorts normalized events by timestamp.
+    /// Use a join field whose indexed values faithfully represent the source keys,
+    /// and document IDs unique within each index.
     pub struct OpenSearchCorrelationBackend {
         base: String,
         sources: Vec<OsCorrSource>,
@@ -1269,104 +1618,75 @@ mod opensearch {
             }
         }
 
-        fn search(&self, index: &str, body: &Value) -> Option<Value> {
-            let url = format!("{}/{}/_search", self.base, index);
-            self.client.post(url).json(body).send().ok()?.json().ok()
-        }
-
-        /// Per-key TOTAL `doc_count` for docs matching `query`, summed across sources,
-        /// via a paginated `composite` aggregation (recall-complete — no terms-size
-        /// cap). The shared primitive behind presence, window candidacy, and the
-        /// cross-store count merge. `None` on a request failure / degraded shard.
-        fn agg_counts(&self, query: &Value) -> Option<BTreeMap<String, u64>> {
-            let mut out: BTreeMap<String, u64> = BTreeMap::new();
-            for s in &self.sources {
-                let mut after: Option<Value> = None;
-                loop {
-                    let mut comp = json!({
-                        "size": self.size,
-                        "sources": [{"k": {"terms": {"field": s.join_path}}}],
-                    });
-                    if let Some(a) = &after {
-                        comp["after"] = a.clone();
-                    }
-                    let body =
-                        json!({"size": 0, "query": query, "aggs": {"ks": {"composite": comp}}});
-                    // A request failure → `None`: stream everything rather than
-                    // under-select on a partial aggregation.
-                    let resp = self.search(&s.index, &body)?;
-                    let agg = &resp["aggregations"]["ks"];
-                    // A missing `buckets` field is a degraded/partial-shard response, not
-                    // a legitimate empty result → `None` (the driver streams everything)
-                    // rather than under-selecting on whatever was collected so far.
-                    let buckets = agg["buckets"].as_array()?;
-                    if buckets.is_empty() {
-                        break;
-                    }
-                    for b in buckets {
-                        if let Some(k) = scalar_key(&b["key"]["k"]) {
-                            *out.entry(k).or_insert(0) += b["doc_count"].as_u64().unwrap_or(0);
-                        }
-                    }
-                    match agg.get("after_key").cloned() {
-                        Some(ak) if !ak.is_null() => after = Some(ak),
-                        _ => break,
-                    }
-                }
-            }
-            Some(out)
-        }
-
-        /// Keys for docs matching `query` whose per-key `doc_count >= min_count`.
-        /// `min_count` of 1 is plain key-presence; higher is a window-count bound.
-        fn keys_for_query_min(&self, query: &Value, min_count: u64) -> Option<BTreeSet<String>> {
-            Some(
-                self.agg_counts(query)?
-                    .into_iter()
-                    .filter(|(_, n)| *n >= min_count)
-                    .map(|(k, _)| k)
-                    .collect(),
+        fn search(
+            &self,
+            stage: &'static str,
+            index: &str,
+            body: &Value,
+        ) -> Result<Value, OpenSearchScanError> {
+            request_json(
+                stage,
+                self.client
+                    .post(format!("{}/{index}/_search", self.base))
+                    .query(&[
+                        ("allow_partial_search_results", "false"),
+                        ("allow_no_indices", "false"),
+                        ("ignore_unavailable", "false"),
+                    ])
+                    .json(body),
             )
         }
 
-        /// Plain key-presence: keys for any doc matching `query` (`min_count` = 1).
+        /// Keys present in candidate documents. Counting those documents cannot
+        /// bound state writes because several rules can write the same flag for
+        /// one document. The correlation engine evaluates the counts during replay.
         fn keys_for_query(&self, query: &Value) -> Option<BTreeSet<String>> {
-            self.keys_for_query_min(query, 1)
-        }
-
-        /// The producers' OR-query for a window (`None` if any can't be expressed).
-        fn producer_query(&self, w: &WindowCount) -> Option<Value> {
-            let mut shoulds = Vec::with_capacity(w.producers.len());
-            for p in &w.producers {
-                shoulds.push(self.emitter.query(p)?);
+            let mut keys = BTreeSet::new();
+            const STAGE: &str = "read correlation keys";
+            for source in &self.sources {
+                let mut after: Option<Value> = None;
+                let mut cursors = BTreeSet::new();
+                let mut shard_count = None;
+                loop {
+                    let mut composite = json!({
+                        "size": self.size,
+                        "sources": [{"k": {"terms": {"field": source.join_path}}}],
+                    });
+                    if let Some(cursor) = &after {
+                        composite["after"] = cursor.clone();
+                    }
+                    let body = json!({
+                        "size":0, "query":query, "aggs":{"ks":{"composite":composite}}
+                    });
+                    let response = self.search(STAGE, &source.index, &body).ok()?;
+                    let shards = complete_search(STAGE, &response).ok()?;
+                    if *shard_count.get_or_insert(shards) != shards {
+                        return None;
+                    }
+                    let aggregation = &response["aggregations"]["ks"];
+                    let buckets = aggregation["buckets"].as_array()?;
+                    if buckets.is_empty() {
+                        break;
+                    }
+                    for bucket in buckets {
+                        if bucket["doc_count"].as_u64()? == 0 {
+                            return None;
+                        }
+                        keys.insert(json_scalar_string(&bucket["key"]["k"])?);
+                    }
+                    let cursor = &aggregation["after_key"];
+                    if cursor.is_null() {
+                        break;
+                    }
+                    // Repeated cursors cannot prove that pagination got to the end.
+                    json_scalar_string(&cursor["k"])?;
+                    if !cursors.insert(cursor.to_string()) {
+                        return None;
+                    }
+                    after = Some(cursor.clone());
+                }
             }
-            Some(json!({"bool": {"should": shoulds, "minimum_should_match": 1}}))
-        }
-
-        /// Keys meeting a window-count lower bound `w`. ES has no per-event sliding
-        /// `RANGE` window, but a key with ≥N producer matches *within* the window
-        /// necessarily has ≥N *total* — so a TOTAL `doc_count >= min_count` over the
-        /// producers' OR-query is a recall-complete over-approximation (exact when
-        /// `within` is None; the engine confirms the actual window otherwise).
-        fn window_keys(&self, w: &WindowCount) -> Option<BTreeSet<String>> {
-            self.keys_for_query_min(&self.producer_query(w)?, w.min_count)
-        }
-
-        /// Per-key TOTAL producer-match count — the raw counts the composite merges
-        /// across stores before thresholding.
-        fn compute_window_counts(&self, w: &WindowCount) -> Option<BTreeMap<String, u64>> {
-            self.agg_counts(&self.producer_query(w)?)
-        }
-    }
-
-    /// Render an ES aggregation/JSON scalar as a key string (matches the decimal form
-    /// `normalize_event` produces from `_source`).
-    fn scalar_key(v: &Value) -> Option<String> {
-        match v {
-            Value::String(s) => Some(s.clone()),
-            Value::Number(n) => Some(n.to_string()),
-            Value::Bool(b) => Some(b.to_string()),
-            _ => None,
+            Some(keys)
         }
     }
 
@@ -1376,11 +1696,8 @@ mod opensearch {
         let mut out = Vec::new();
         for k in keys {
             out.push(Value::String((*k).clone()));
-            if let Ok(i) = k.parse::<i64>() {
-                out.push(json!(i));
-            } else if let Ok(f) = k.parse::<f64>() {
-                // a float-mapped join field (matches Mongo's key_variants)
-                out.push(json!(f));
+            if let Ok(number) = serde_json::from_str::<serde_json::Number>(k) {
+                out.push(Value::Number(number));
             }
         }
         out
@@ -1388,79 +1705,63 @@ mod opensearch {
 
     impl CorrelationBackend for OpenSearchCorrelationBackend {
         fn prunable(&self, ir: &CorrelationIr) -> bool {
-            ir.rules.iter().all(|r| self.emitter.query(&r.ir).is_some())
-        }
-
-        fn window_counts(&self, w: &WindowCount) -> Option<BTreeMap<String, u64>> {
-            self.compute_window_counts(w)
+            ir.rules
+                .iter()
+                .all(|r| self.emitter.source_query(&r.ir).is_some())
         }
 
         fn candidate_keys(&self, ir: &CorrelationIr) -> Option<CandidateKeys> {
-            presence_candidacy(ir, |r| self.keys_for_query(&self.emitter.query(&r.ir)?))
-        }
-
-        fn candidate_keys_windowed(&self, ir: &CorrelationIr) -> Option<CandidateKeys> {
-            // Push the count lower bound as a TOTAL `doc_count >= min` over the
-            // producers (recall-complete vs the windowed count); the engine confirms
-            // the actual sliding window. A producer that can't be expressed → None →
-            // fall back to presence candidacy.
-            windowed_candidacy(
-                ir,
-                |r| self.keys_for_query(&self.emitter.query(&r.ir)?),
-                |_r, w| self.window_keys(w),
-            )
+            presence_candidacy(ir, |r| {
+                self.keys_for_query(&self.emitter.source_query(&r.ir)?)
+            })
         }
 
         fn stream(&self, keys: Option<&CandidateKeys>) -> Result<Box<dyn EventStream>, String> {
             let all: BTreeSet<&String> = keys
                 .map(|ck| ck.per_rule.iter().flat_map(|(_, k)| k.iter()).collect())
                 .unwrap_or_default();
+            if keys.is_some() && all.is_empty() {
+                return Ok(Box::new(EventBatch::new(Vec::new())));
+            }
             let terms = key_terms(&all);
             let mut flat = Vec::new();
-            for s in &self.sources {
+            const STAGE: &str = "read correlation events";
+            for source in &self.sources {
+                // Preserve source timestamp and ID order before normalization.
+                // The index name makes the cursor unique across indices.
+                let sort = json!([{&source.ts_path:"asc"}, {"_id":"asc"}, {"_index":"asc"}]);
                 let query = match keys {
                     Some(_) => {
-                        json!({"bool": {"filter": [{"terms": {s.join_path.clone(): terms}}]}})
+                        json!({"bool": {"filter": [{"terms": {&source.join_path: terms}}]}})
                     }
                     None => json!({"match_all": {}}),
                 };
-                let mut after: Option<Value> = None;
+                let mut pager = HitPager::default();
                 loop {
-                    let mut body = json!({
-                        "size": self.size,
-                        "query": query,
-                        "sort": [{s.ts_path.clone(): "asc"}, {"_id": "asc"}],
-                    });
-                    if let Some(a) = &after {
-                        body["search_after"] = a.clone();
-                    }
-                    // A request failure → Err: a partial/truncated stream would
-                    // silently under-detect.
-                    let resp = self
-                        .search(&s.index, &body)
-                        .ok_or_else(|| format!("opensearch stream {}: request failed", s.index))?;
-                    let Some(hits) = resp["hits"]["hits"].as_array() else {
-                        return Err(format!("opensearch stream {}: malformed hits", s.index));
+                    let body = pager.body(self.size, &sort, &query);
+                    let response = match self.search(STAGE, &source.index, &body) {
+                        Ok(response) => response,
+                        // A terms filter can exceed the index's size limit.
+                        // Restart with a complete unfiltered replay before
+                        // exposing any of the filtered scan's events.
+                        Err(_) if keys.is_some() => return self.stream(None),
+                        Err(error) => return Err(error.to_string()),
                     };
-                    if hits.is_empty() {
+                    let done = pager
+                        .visit(STAGE, self.size, 3, &response, |event| {
+                            normalize_event(
+                                event,
+                                &source.join_path,
+                                &source.ts_path,
+                                &self.key_field,
+                                &self.ts_field,
+                                &mut flat,
+                            );
+                            Ok(())
+                        })
+                        .map_err(|e| e.to_string())?;
+                    if done {
                         break;
-                    }
-                    for h in hits {
-                        normalize_event(
-                            &h["_source"],
-                            &s.join_path,
-                            &s.ts_path,
-                            &self.key_field,
-                            &self.ts_field,
-                            &mut flat,
-                        );
-                    }
-                    if hits.len() < self.size {
-                        break;
-                    }
-                    match hits.last().and_then(|h| h.get("sort").cloned()) {
-                        Some(srt) => after = Some(srt),
-                        None => break,
                     }
                 }
             }
@@ -2111,6 +2412,8 @@ mod topology {
         sources: Vec<SourceConfig>,
         #[serde(default)]
         mapping: BTreeMap<String, Vec<String>>,
+        #[serde(default)]
+        keyword_fields: Vec<String>,
         any_field: Option<String>,
     }
 
@@ -2282,10 +2585,14 @@ mod topology {
     ) -> Result<Box<dyn CorrelationBackend>, String> {
         let uri = resolve(s.uri.as_deref().ok_or("opensearch store needs 'uri'")?)?;
         let owned = source_tuples(s);
+        let mut mapping = field_mapping(s);
+        for field in &s.keyword_fields {
+            mapping = mapping.set_kind(field, crate::store::FieldKind::Keyword);
+        }
         Ok(Box::new(super::OpenSearchCorrelationBackend::new(
             &uri,
             &refs(&owned),
-            field_mapping(s),
+            mapping,
             key,
             ts,
         )))

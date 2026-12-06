@@ -7,9 +7,9 @@
  * defined in src/ffi.rs; this header is hand-maintained to match it (cbindgen
  * may be used to regenerate it once installed).
  *
- * Memory: strings and handles returned by argon_matrix_* are owned by the caller and
- * MUST be released with the matching argon_matrix_*_free. Every function tolerates NULL
- * and never lets a Rust panic cross the boundary.
+ * Strings and handles returned by argon_matrix_* belong to the caller. Release
+ * each one once with its matching argon_matrix_*_free function. Keep handles,
+ * NUL-terminated strings, and byte buffers valid for the duration of each call.
  */
 #ifndef ARGON_MATRIX_H
 #define ARGON_MATRIX_H
@@ -36,8 +36,9 @@ ArgonMatrixRuleSet *argon_matrix_compile(const char *rules_json, char **err_out)
 
 /*
  * Scan a raw byte buffer. Returns an allocated Detections-JSON string (free with
- * argon_matrix_string_free) or NULL on error. `name` may be NULL (defaults to empty);
- * `data` may be NULL only when `len` is 0.
+ * argon_matrix_string_free) or NULL on error. A NULL `name` defaults to empty.
+ * A NULL `data` with positive `len` returns NULL. A zero `len` scans an empty
+ * buffer, including when `data` is NULL.
  */
 char *argon_matrix_scan_bytes(const ArgonMatrixRuleSet *handle, const char *name,
                       const uint8_t *data, size_t len);
@@ -51,7 +52,9 @@ char *argon_matrix_scan_json(const ArgonMatrixRuleSet *handle, const char *doc_j
 /* Free a ruleset handle from argon_matrix_compile. NULL is a no-op. */
 void argon_matrix_ruleset_free(ArgonMatrixRuleSet *handle);
 
-/* Free a string returned by any argon_matrix_* function. NULL is a no-op. */
+/* Free a string returned by any argon_matrix_* function. NULL is a no-op.
+ * Preserve the original terminating NUL and do not insert an earlier NUL.
+ */
 void argon_matrix_string_free(char *s);
 
 #ifdef __cplusplus

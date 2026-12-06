@@ -3,7 +3,7 @@
 
 use std::io::Cursor;
 
-use argon_matrix::{parse_ruleset, RuleSet};
+use argon_matrix::{parse_ruleset, Config, RuleSet, ScanLimits};
 
 fn engine() -> RuleSet {
     let r = r#"[
@@ -64,4 +64,72 @@ fn matches_across_many_small_chunks() {
         .unwrap();
     assert!(fired.contains("mz"));
     assert!(fired.contains("evil"));
+}
+
+#[test]
+fn whole_word_checks_use_the_real_stream_boundaries() {
+    let rules = RuleSet::from_json(
+        r#"[{"id":"word","name":"Word","category":"test","severity":10,
+             "strings":{"m":{"buffer":"*","content":"cat","fullword":true}},
+             "condition":"m"}]"#,
+    )
+    .unwrap();
+
+    for input in [b"catalog".as_slice(), b"scat rest", b"cat"] {
+        let expected = rules
+            .scan(&argon_matrix::Document::from_bytes("f", input.to_vec()))
+            .into_iter()
+            .map(|detection| detection.rule_id)
+            .collect();
+        assert_eq!(rules.scan_reader("f", input, 3, 2).unwrap(), expected);
+    }
+}
+
+#[test]
+fn regex_assertions_use_the_real_stream_boundaries() {
+    let rules = RuleSet::from_json(
+        r#"[{"id":"start","name":"Start","category":"test","severity":10,
+             "strings":{"m":{"buffer":"*","re":"^ready","engine":"linear"}},
+             "condition":"m"}]"#,
+    )
+    .unwrap();
+
+    assert!(rules
+        .scan_reader("f", b"laterready".as_slice(), 5, 0)
+        .unwrap()
+        .is_empty());
+    assert!(rules
+        .scan_reader("f", b"ready later".as_slice(), 2, 0)
+        .unwrap()
+        .contains("start"));
+}
+
+#[test]
+fn whole_input_scan_reports_a_configured_size_limit() {
+    let config = Config {
+        limits: ScanLimits {
+            max_node_bytes: Some(3),
+            ..ScanLimits::default()
+        },
+        ..Config::default()
+    };
+    let rules = RuleSet::from_json_with(
+        r#"[{"id":"word","name":"Word","category":"test","severity":10,
+             "strings":{"m":{"buffer":"*","content":"cat","fullword":true}},
+             "condition":"m"}]"#,
+        &config,
+    )
+    .unwrap();
+
+    assert!(rules
+        .scan_reader("f", b"cat".as_slice(), 2, 1)
+        .unwrap()
+        .contains("word"));
+    assert_eq!(
+        rules
+            .scan_reader("f", b"cat ".as_slice(), 2, 1)
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::InvalidData
+    );
 }

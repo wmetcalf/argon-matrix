@@ -53,21 +53,10 @@ fn scan_config() -> Config {
     }
 }
 
-/// Emit a PostgreSQL `WARNING` if any fail-safe cap fired, so an in-DB scan that was
-/// only partially processed is visible to the client rather than silently truncated.
+/// Emit a PostgreSQL `WARNING` when a matcher error or cap affected coverage.
 fn warn_if_capped(d: &ScanDiagnostics) {
-    // `any_capped()` (not a hand-listed field check) gates the warning, so a cap
-    // added to ScanDiagnostics later still triggers it.
     if d.any_capped() {
-        warning!(
-            "pg_argon_matrix: scan hit resource caps (flatten_truncations={}, \
-             nodes_over_max_bytes={}, for_iterations_clamped={}, hash_radius_clamped={}); \
-             result may be incomplete",
-            d.flatten_truncations,
-            d.nodes_over_max_bytes,
-            d.for_iterations_clamped,
-            d.hash_radius_clamped
-        );
+        warning!("pg_argon_matrix: scan may be incomplete ({:?})", d);
     }
 }
 

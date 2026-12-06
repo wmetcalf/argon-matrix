@@ -90,9 +90,9 @@ OpenSearch multi-shard response-header limit).
    | predicate / field                         | OpenSearch        | Mongo                    | Postgres                          |
    |-------------------------------------------|-------------------|--------------------------|-----------------------------------|
    | equality (`compare eq`) / exact keyword   | `term`            | exact `$eq`              | jsonb `@>` containment            |
-   | analyzed text, whole-token literal        | `match_phrase`    | `$text` (if text index)  | `to_tsvector @@` (if FTS)         |
+   | analyzed text                             | confirm source       | `$text` (if text index)  | `to_tsvector @@` (if FTS)         |
    | numeric / `byte_test` / `filesize`        | `range`           | `$gt/$lt`                | `<`/`>` on cast                   |
-   | substring literal (default content/regex) | `wildcard *x*`    | `$regex` (anchorless)    | `ILIKE '%x%'` (`pg_trgm` if present)|
+   | substring literal (default content/regex) | `wildcard *x*` on keywords    | `$regex` (anchorless)    | `ILIKE '%x%'` (`pg_trgm` if present)|
    | presence (`exists`)                       | `exists`          | `$exists`                | `IS NOT NULL`                     |
    | nocase / non-UTF-8 / NUL / sub-2-byte     | confirm-only      | confirm-only             | confirm-only                      |
    | no extractable anchor (pure regex, hash)  | full-window       | full-window              | full-window                       |
@@ -171,8 +171,9 @@ OpenSearch multi-shard response-header limit).
   *indexed* term, so a keyword field with `ignore_above` truncation or a
   `normalizer` (lowercasing, etc.) can miss a value that Stage-2 matches over
   `_source`. Declaring a field `Keyword` is the operator's assertion that its index
-  is lossless; otherwise leave it `Text` (substring `wildcard`, which reads the
-  whole value).
+  is lossless. Leave analyzed fields as `Text` so OpenSearch substring and
+  equality predicates are confirmed against the source. OpenSearch correlation
+  topologies declare lossless indexed paths in `keyword_fields`.
 
 **Non-goals**
 

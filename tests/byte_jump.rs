@@ -153,3 +153,16 @@ fn out_of_bounds_is_safe() {
         "condition":"m"}]"#;
     assert!(rs(r2).scan(&d(vec![9, b'Z', b'Z'])).is_empty());
 }
+
+#[test]
+fn later_content_occurrence_can_supply_relative_jump() {
+    let r = r#"[{"id":"x:later","name":"n","category":"c","severity":10,
+        "strings":{"m":{"buffer":"*","chain":[
+            {"content":"HDR"},
+            {"byte_jump":{"bytes":1,"offset":0,"relative":true}},
+            {"content":"END","within":3}
+        ]}},
+        "condition":"m"}]"#;
+    let engine = rs(r);
+    assert_eq!(engine.scan(&d(b"HDR\x00xxHDR\x02xxEND".to_vec())).len(), 1);
+}

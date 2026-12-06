@@ -66,15 +66,12 @@ impl WasmRuleSet {
 
     fn scan_doc(&self, doc: &Document) -> Result<JsValue, JsError> {
         let (detections, diag) = self.inner.scan_with_diagnostics(doc);
+        let mut diagnostics =
+            serde_json::to_value(&diag).map_err(|e| JsError::new(&e.to_string()))?;
+        diagnostics["any_capped"] = diag.any_capped().into();
         let result = serde_json::json!({
             "detections": detections,
-            "diagnostics": {
-                "flatten_truncations": diag.flatten_truncations,
-                "nodes_over_max_bytes": diag.nodes_over_max_bytes,
-                "for_iterations_clamped": diag.for_iterations_clamped,
-                "hash_radius_clamped": diag.hash_radius_clamped,
-                "any_capped": diag.any_capped(),
-            },
+            "diagnostics": diagnostics,
         });
         // json_compatible: plain JS objects/arrays (not Map), matching JSON semantics.
         use serde::Serialize;
