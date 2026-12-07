@@ -8,6 +8,8 @@ import { loadEngine as loadDownloadEngine } from "../examples/browser_extension_
 
 const wasm = readFileSync(process.argv[2] ?? new URL("./argon_matrix.wasm", import.meta.url));
 const eng = await loadEngine(wasm, { log: () => {} });
+const manifest = readFileSync(new URL("../Cargo.toml", import.meta.url), "utf8");
+const engineVersion = /^version = "([^"]+)"/m.exec(manifest)[1];
 
 let pass = 0, fail = 0;
 const ok = (c, m) => (c ? (pass++, console.log("  ok  " + m)) : (fail++, console.log("FAIL  " + m)));
@@ -86,6 +88,7 @@ console.log("engine version:", eng.version());
 // from a completed scan with an empty detections array.
 for (const [name, makeEngine] of [["WASI", loadEngine], ["download extension", loadDownloadEngine]]) {
   const engine = await makeEngine(wasm);
+  ok(engine.version() === engineVersion, name + " reports engine version " + engineVersion);
   const rs = engine.compile("[]");
   try {
     assert.deepEqual(engine.scanJson(rs, "{}"), { detections: [] });

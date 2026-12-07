@@ -230,31 +230,46 @@ impl EnrichmentRequest {
         self.input.path()
     }
 
-    /// The content key for caching/dedup. Equal to [`input_digest`] for a
-    /// single-input callout (so a host `seed` by primary digest still hits); when
-    /// `context` is present it is the digest of (primary ‖ each context digest), so a
-    /// different set of context inputs is a distinct cache entry.
-    ///
-    /// [`input_digest`]: EnrichmentRequest::input_digest
+    /// The content key for caching/dedup. A primary input with no context or tools
+    /// retains its original digest. For other requests the key includes the input,
+    /// context labels and digests, and full tool specifications.
     pub fn cache_digest(&self) -> [u8; 32] {
         if self.context.is_empty() && self.tools.is_empty() {
             return self.input_digest;
         }
         use sha2::{Digest, Sha256};
+        fn field(h: &mut Sha256, bytes: &[u8]) {
+            h.update((bytes.len() as u64).to_le_bytes());
+            h.update(bytes);
+        }
+
         let mut h = Sha256::new();
+        h.update(b"argon-matrix/enrichment-cache/v2");
         h.update(self.input_digest);
+        h.update((self.context.len() as u64).to_le_bytes());
         for c in &self.context {
+            field(&mut h, c.label.as_bytes());
             h.update(c.digest);
         }
+        h.update((self.tools.len() as u64).to_le_bytes());
         for t in &self.tools {
-            // The full advertised tool identity changes what the model is asked to
-            // do, so all of it invalidates the cache — not just the name. (Editing a
-            // tool's description or parameter schema must not reuse a stale verdict.)
-            h.update(t.name.as_bytes());
-            h.update(t.description.as_bytes());
-            h.update(serde_json::to_vec(&t.parameters).unwrap_or_default());
-            if let Some((_, dg)) = &t.run_input {
-                h.update(dg);
+            field(&mut h, t.name.as_bytes());
+            field(&mut h, t.description.as_bytes());
+            field(
+                &mut h,
+                &serde_json::to_vec(&t.parameters).unwrap_or_default(),
+            );
+            field(&mut h, t.run_tool.as_bytes());
+            h.update([match t.run_contract {
+                Contract::Bytes => 0,
+                Contract::Json => 1,
+            }]);
+            match &t.run_input {
+                Some((_, digest)) => {
+                    h.update([1]);
+                    h.update(digest);
+                }
+                None => h.update([0]),
             }
         }
         h.finalize().into()
@@ -267,9 +282,8 @@ impl EnrichmentRequest {
 pub struct ScanOutcome {
     pub detections: Vec<Detection>,
     pub enrichments: Vec<EnrichmentRequest>,
-    /// Enrichment callouts NOT emitted because their resolved input exceeded
-    /// `max_enrich_input_bytes` — surfaced so a skipped (potentially OOM-sized) input
-    /// is visible rather than a silently dropped detection path. 0 when uncapped.
+    /// Enrichment requests omitted because a resolved input exceeded
+    /// `max_enrich_input_bytes` or its size was unavailable. Zero when uncapped.
     pub enrich_inputs_skipped: usize,
 }
 
@@ -346,14 +360,14 @@ impl RuleSet {
             let Some((source, digest)) = self.resolve_enrich_input(ri, rule, en, doc) else {
                 continue;
             };
-            // Skip a callout whose input is over the size cap rather than hand the
-            // host a (possibly OOM-sized) file/buffer to materialize — surfaced so the
-            // dropped path is visible.
-            if let Some(cap) = self.limits().max_enrich_input_bytes {
-                if source.size_hint().is_some_and(|n| n > cap) {
-                    enrich_inputs_skipped += 1;
-                    continue;
-                }
+            let exceeds_cap = |input: &InputSource| {
+                self.limits()
+                    .max_enrich_input_bytes
+                    .is_some_and(|cap| input.size_hint().is_none_or(|n| n > cap))
+            };
+            if exceeds_cap(&source) {
+                enrich_inputs_skipped += 1;
+                continue;
             }
             // Resolve each extra labeled input (e.g. a screenshot paired with the
             // URL). An unresolvable context part is omitted, not fatal — the primary
@@ -387,6 +401,19 @@ impl RuleSet {
                         run_contract: t.run_contract,
                     })
                     .collect();
+            if context
+                .iter()
+                .map(|part| &part.input)
+                .chain(
+                    tools
+                        .iter()
+                        .filter_map(|tool| tool.run_input.as_ref().map(|(input, _)| input)),
+                )
+                .any(exceeds_cap)
+            {
+                enrich_inputs_skipped += 1;
+                continue;
+            }
             let request = EnrichmentRequest {
                 rule_id: rule.id.clone(),
                 tool: en.tool.clone(),
@@ -668,10 +695,9 @@ fn json_path<'a>(mut cur: &'a serde_json::Value, path: &str) -> Option<&'a serde
             cur = cur.get(field)?;
         }
         while !brackets.is_empty() {
-            let close = brackets.find(']')?;
-            let idx: usize = brackets[1..close].parse().ok()?;
-            cur = cur.get(idx)?;
-            brackets = &brackets[close + 1..];
+            let (index, rest) = brackets.strip_prefix('[')?.split_once(']')?;
+            cur = cur.get(index.parse::<usize>().ok()?)?;
+            brackets = rest;
         }
     }
     Some(cur)
@@ -866,6 +892,10 @@ mod command {
                 tool: req.tool.clone(),
                 msg: e,
             };
+            let input = req
+                .input_bytes()
+                .map_err(|e| fail(e.to_string()))?
+                .into_owned();
             let mut child = Command::new(program)
                 .args(args)
                 .stdin(Stdio::piped())
@@ -879,12 +909,6 @@ mod command {
             // hung tool nor one that floods stdout can block us). Dropping the stdin
             // handle closes it (EOF); killing the child closes stdout (reader returns).
             let stdin = child.stdin.take();
-            // Materialize the input (reads the file for a file-backed input) — this
-            // in-process executor pipes it to the tool's stdin.
-            let input = req
-                .input_bytes()
-                .map_err(|e| fail(e.to_string()))?
-                .into_owned();
             let writer = std::thread::spawn(move || {
                 if let Some(mut s) = stdin {
                     let _ = s.write_all(&input);
@@ -896,42 +920,41 @@ mod command {
                 let mut out = Vec::new();
                 if let Some(s) = stdout {
                     // Read one past the cap so an over-large output is detectable.
-                    let _ = s.take(cap as u64 + 1).read_to_end(&mut out);
+                    let _ = s.take((cap as u64).saturating_add(1)).read_to_end(&mut out);
                 }
                 out
             });
 
             let deadline = Instant::now() + self.timeout;
-            let mut killed = false;
-            loop {
+            let result = loop {
                 match child.try_wait() {
-                    Ok(Some(_)) => break,
+                    Ok(Some(status)) => break Ok(status),
                     Ok(None) => {
                         if Instant::now() >= deadline {
-                            let _ = child.kill();
-                            let _ = child.wait();
-                            killed = true;
-                            break;
+                            break Err(EnrichError::Timeout {
+                                tool: req.tool.clone(),
+                                secs: self.timeout.as_secs(),
+                            });
                         }
                         std::thread::sleep(Duration::from_millis(20));
                     }
-                    Err(e) => return Err(fail(e.to_string())),
+                    Err(e) => break Err(fail(e.to_string())),
                 }
+            };
+            if result.is_err() {
+                let _ = child.kill();
+                let _ = child.wait();
             }
-
             let _ = writer.join();
             let out = reader
                 .join()
                 .map_err(|_| fail("stdout reader panicked".into()))?;
-
-            if killed {
-                return Err(EnrichError::Timeout {
-                    tool: req.tool.clone(),
-                    secs: self.timeout.as_secs(),
-                });
-            }
+            let status = result?;
             if out.len() > self.max_output {
                 return Err(EnrichError::OutputTooLarge(self.max_output));
+            }
+            if !status.success() {
+                return Err(fail(format!("process exited unsuccessfully ({status})")));
             }
             Ok(out)
         }

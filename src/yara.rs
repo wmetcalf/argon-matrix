@@ -6,7 +6,8 @@
 //! are reused and the prefilter stays sound automatically. Unsupported YARA
 //! features return a clear `Err` rather than silently miscompiling: other modules,
 //! `math.*` beyond `math.entropy(0, filesize)`, `pe.` function-calls with args
-//! (`pe.imports(..)`), bitwise ops, and `pe.version_info[..]` map access.
+//! (`pe.imports(..)`), bitwise ops, `pe.version_info[..]` map access, and `global`
+//! rules. Private rules participate in cross-rule references without emitting detections.
 //!
 //! Supported (≈95% of a real CAPE rule corpus imports cleanly): multiple rules;
 //! optional `meta:`; `strings:` with text (`"..."` +
@@ -21,8 +22,8 @@
 //! **`uintN(off)` / signed `intN(off)`** (and `…be`, plus negative literals)
 //! `<cmp> val` (→ `byte_test`) including nested accessors like
 //! `uint32(uint32(0x3C))`, and **`filesize <cmp> N[KB|MB|GB]`** (→ `isdataat`).
-//! YARA string ids with a leading digit (`$10`) are sanitized (→ `_10`) so they
-//! survive the condition lexer.
+//! YARA string identifiers that would collide or fail to lex in the native condition
+//! grammar receive distinct predicate names.
 //!
 //! Two module-style surfaces lower onto existing constructs rather than into the
 //! matcher: the **`pe.` module** → an `MZ`-gated `pe` enrichment callout whose
@@ -35,12 +36,13 @@
 //! YARA strings match the whole input, so every imported predicate targets buffer `*`.
 
 use serde_json::{json, Map, Value};
+use std::collections::{HashMap, HashSet};
 
 use crate::rule::Rule;
 
 /// Import a YARA ruleset (subset) into compiled argon-matrix [`Rule`]s.
 pub fn import(src: &str) -> Result<Vec<Rule>, String> {
-    let clean = strip_comments(src);
+    let clean = strip_comments(src)?;
     let chars: Vec<char> = clean.chars().collect();
     // Pre-pass: collect every rule name so a bare rule-name in a condition is
     // recognized as a CROSS-RULE reference (passed through bare → the engine's
@@ -49,7 +51,8 @@ pub fn import(src: &str) -> Result<Vec<Rule>, String> {
     let mut rules: Vec<Value> = Vec::new();
     let mut i = 0;
     while let Some(start) = find_keyword(&chars, i, "rule") {
-        let (rule_json, next) = parse_rule(&chars, start, &rule_names)?;
+        let modifiers = chars[i..start].iter().collect::<String>();
+        let (rule_json, next) = parse_rule(&chars, start, &modifiers, &rule_names)?;
         rules.push(rule_json);
         i = next;
     }
@@ -63,8 +66,8 @@ pub fn import(src: &str) -> Result<Vec<Rule>, String> {
 /// Names of every `rule <name>` in the source (bodies skipped via brace matching),
 /// so cross-rule references resolve. Tolerant: malformed input just yields fewer
 /// names (parse_rule reports the real error).
-fn collect_rule_names(chars: &[char]) -> std::collections::HashSet<String> {
-    let mut names = std::collections::HashSet::new();
+fn collect_rule_names(chars: &[char]) -> HashSet<String> {
+    let mut names = HashSet::new();
     let mut i = 0;
     while let Some(start) = find_keyword(chars, i, "rule") {
         let after = skip_ws(chars, start + 4);
@@ -87,77 +90,74 @@ fn is_ident(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '_'
 }
 
-/// Find `kw` as a standalone word at/after `from`; returns the index of `kw`.
-fn find_keyword(s: &[char], from: usize, kw: &str) -> Option<usize> {
+/// Find a standalone word outside quoted text or regex literals.
+fn find_keyword(s: &[char], mut i: usize, kw: &str) -> Option<usize> {
     let k: Vec<char> = kw.chars().collect();
-    let mut i = from;
     while i + k.len() <= s.len() {
-        if s[i..i + k.len()] == k[..]
+        if matches!(s[i], '"' | '/') {
+            i = literal_end(s, i)?;
+        } else if s[i..i + k.len()] == k[..]
             && (i == 0 || !is_ident(s[i - 1]))
             && (i + k.len() == s.len() || !is_ident(s[i + k.len()]))
         {
             return Some(i);
+        } else {
+            i += 1;
         }
-        i += 1;
     }
     None
 }
 
-/// Strip `//` line and `/* */` block comments, respecting `"..."` strings.
-fn strip_comments(src: &str) -> String {
+/// Find the position after a quoted text or regex literal's closing delimiter.
+fn literal_end(s: &[char], start: usize) -> Option<usize> {
+    let delimiter = s[start];
+    let mut i = start + 1;
+    while i < s.len() {
+        match s[i] {
+            '\\' => i += 2,
+            c if c == delimiter => return Some(i + 1),
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+/// Strip comments without interpreting literal contents or joining adjacent tokens.
+fn strip_comments(src: &str) -> Result<String, String> {
     let s: Vec<char> = src.chars().collect();
     let mut out = String::with_capacity(src.len());
     let mut i = 0;
-    let mut in_str = false;
     while i < s.len() {
-        let c = s[i];
-        if in_str {
-            out.push(c);
-            if c == '\\' && i + 1 < s.len() {
-                out.push(s[i + 1]);
+        match (s[i], s.get(i + 1)) {
+            ('/', Some('/')) => {
+                while i < s.len() && s[i] != '\n' {
+                    i += 1;
+                }
+            }
+            ('/', Some('*')) => {
                 i += 2;
-                continue;
+                while i + 1 < s.len() && !(s[i] == '*' && s[i + 1] == '/') {
+                    i += 1;
+                }
+                if i + 1 >= s.len() {
+                    return Err("unterminated block comment".into());
+                }
+                i += 2;
+                out.push(' ');
             }
-            if c == '"' {
-                in_str = false;
+            ('"' | '/', _) => {
+                let end = literal_end(&s, i)
+                    .ok_or_else(|| format!("unterminated literal starting with {:?}", s[i]))?;
+                out.extend(s[i..end].iter());
+                i = end;
             }
-            i += 1;
-            continue;
-        }
-        if c == '"' {
-            in_str = true;
-            out.push(c);
-            i += 1;
-            continue;
-        }
-        // Outside a string, a backslash escapes the next char — this only happens
-        // inside a `/regex/`, where `\/` is the escaped delimiter. Copy the pair so
-        // an escaped slash (`...\/\/...`) isn't mistaken for the start of a `//`
-        // comment (which would eat the regex's real closing `/` and the rest).
-        if c == '\\' && i + 1 < s.len() {
-            out.push(c);
-            out.push(s[i + 1]);
-            i += 2;
-            continue;
-        }
-        if c == '/' && i + 1 < s.len() && s[i + 1] == '/' {
-            while i < s.len() && s[i] != '\n' {
+            (c, _) => {
+                out.push(c);
                 i += 1;
             }
-            continue;
         }
-        if c == '/' && i + 1 < s.len() && s[i + 1] == '*' {
-            i += 2;
-            while i + 1 < s.len() && !(s[i] == '*' && s[i + 1] == '/') {
-                i += 1;
-            }
-            i += 2;
-            continue;
-        }
-        out.push(c);
-        i += 1;
     }
-    out
+    Ok(out)
 }
 
 fn skip_ws(s: &[char], mut i: usize) -> usize {
@@ -165,18 +165,6 @@ fn skip_ws(s: &[char], mut i: usize) -> usize {
         i += 1;
     }
     i
-}
-
-/// Make a YARA string identifier safe to use as an argon condition predicate name.
-/// YARA allows digit-leading ids (`$10`), but the argon condition lexer would read a
-/// leading digit as a number — so prefix those with `_` (`$10` → `_10`). Applied
-/// uniformly to the predicate map AND every condition reference so `them`/`@`/`#`/`!`
-/// and explicit `$id` refs all resolve to the same name.
-fn sanitize_id(id: &str) -> String {
-    match id.chars().next() {
-        Some(c) if c.is_ascii_digit() => format!("_{id}"),
-        _ => id.to_string(),
-    }
 }
 
 fn read_ident(s: &[char], mut i: usize) -> (String, usize) {
@@ -192,12 +180,21 @@ fn read_ident(s: &[char], mut i: usize) -> (String, usize) {
 fn parse_rule(
     s: &[char],
     kw_at: usize,
-    rule_names: &std::collections::HashSet<String>,
+    prefix: &str,
+    rule_names: &HashSet<String>,
 ) -> Result<(Value, usize), String> {
     let mut i = skip_ws(s, kw_at + 4); // past "rule"
     let (name, ni) = read_ident(s, i);
     if name.is_empty() {
         return Err("expected a rule name after `rule`".into());
+    }
+    let mut private = false;
+    for modifier in prefix.split_whitespace().rev() {
+        match modifier {
+            "private" => private = true,
+            "global" => return Err(format!("rule '{name}': global rules are unsupported")),
+            _ => break,
+        }
     }
     i = skip_ws(s, ni);
     let mut category = "yara".to_string();
@@ -228,13 +225,18 @@ fn parse_rule(
         Some(sec) => parse_strings(sec)?,
         None => Vec::new(),
     };
-    let ids: Vec<String> = preds.iter().map(|(id, _)| id.clone()).collect();
-    let lowered = translate_condition(condition, &ids, rule_names)
+    let mut names = LocalNames {
+        rule_names,
+        used: HashSet::new(),
+        next_alias: 0,
+    };
+    let strings = assign_string_aliases(preds, &mut names)?;
+    let lowered = translate_condition(condition, &strings, &mut names)
         .map_err(|e| format!("rule '{name}': condition: {e}"))?;
 
     let mut strings_map = Map::new();
-    for (id, pred) in preds {
-        strings_map.insert(id, pred);
+    for string in strings {
+        strings_map.insert(string.alias, string.predicate);
     }
     // Predicates synthesized from `uintN(off) <cmp> val` / `pe.<field>` comparisons
     // (incl. the bound predicates of any same-object group).
@@ -244,13 +246,19 @@ fn parse_rule(
     // A `pe.` rule gains an MZ gate + a `pe` enrichment callout: the matcher never
     // parses PE itself — a PE-parser enricher injects the `pe` artifact that the
     // synthesized `path:"pe.…"` predicates select.
-    if lowered.uses_pe {
-        strings_map.insert("__pe_mz".into(), json!({"buffer": "*", "content": "MZ"}));
+    let pe_gate = lowered
+        .uses_pe
+        .then(|| names.allocate("__pe_mz".to_owned()));
+    if let Some(gate) = &pe_gate {
+        strings_map.insert(gate.clone(), json!({"buffer": "*", "content": "MZ"}));
     }
 
     let mut rule = Map::new();
     rule.insert("id".into(), json!(name));
     rule.insert("name".into(), json!(name));
+    if private {
+        rule.insert("silent".into(), json!(true));
+    }
     rule.insert("category".into(), json!(category));
     rule.insert("severity".into(), json!(50));
     rule.insert("strings".into(), Value::Object(strings_map));
@@ -266,10 +274,10 @@ fn parse_rule(
     if !lowered.same.is_empty() {
         rule.insert("same".into(), Value::Array(lowered.same));
     }
-    if lowered.uses_pe {
+    if let Some(gate) = pe_gate {
         rule.insert(
             "enrich".into(),
-            json!({"when": "__pe_mz", "tool": "pe", "input": "*", "as": "pe", "contract": "json"}),
+            json!({"when": gate, "tool": "pe", "input": "*", "as": "pe", "contract": "json"}),
         );
     }
     Ok((Value::Object(rule), body_end + 1))
@@ -279,35 +287,12 @@ fn parse_rule(
 fn match_brace(s: &[char], open: usize) -> Result<usize, String> {
     let mut depth = 0i32;
     let mut i = open;
-    let mut in_str = false;
-    let mut in_re = false;
     while i < s.len() {
-        let c = s[i];
-        if in_str {
-            if c == '\\' {
-                i += 2;
+        match s[i] {
+            '"' | '/' => {
+                i = literal_end(s, i).ok_or("unterminated literal in rule body")?;
                 continue;
             }
-            if c == '"' {
-                in_str = false;
-            }
-            i += 1;
-            continue;
-        }
-        if in_re {
-            if c == '\\' {
-                i += 2;
-                continue;
-            }
-            if c == '/' {
-                in_re = false;
-            }
-            i += 1;
-            continue;
-        }
-        match c {
-            '"' => in_str = true,
-            '/' => in_re = true,
             '{' => depth += 1,
             '}' => {
                 depth -= 1;
@@ -322,29 +307,25 @@ fn match_brace(s: &[char], open: usize) -> Result<usize, String> {
     Err("unbalanced braces in rule body".into())
 }
 
-/// Return the chars of `section_name:`'s content, up to the next top-level
-/// section header (`strings:`/`condition:`/`meta:`) or end of body.
+/// Return a section's content up to the next header or the end of the rule body.
 fn section<'a>(body: &'a [char], name: &str) -> Option<&'a [char]> {
-    let hdr: Vec<char> = format!("{name}:").chars().collect();
-    let at = find_header(body, &hdr)?;
-    let start = at + hdr.len();
-    let mut end = body.len();
-    for other in ["meta:", "strings:", "condition:"] {
-        let oh: Vec<char> = other.chars().collect();
-        if let Some(p) = find_header(&body[start..], &oh) {
-            end = end.min(start + p);
-        }
-    }
+    let (_, start) = find_header(body, 0, name)?;
+    let end = ["meta", "strings", "condition"]
+        .iter()
+        .filter_map(|other| find_header(body, start, other).map(|(at, _)| at))
+        .min()
+        .unwrap_or(body.len());
     Some(&body[start..end])
 }
 
-fn find_header(s: &[char], hdr: &[char]) -> Option<usize> {
-    let mut i = 0;
-    while i + hdr.len() <= s.len() {
-        if s[i..i + hdr.len()] == *hdr && (i == 0 || !is_ident(s[i - 1])) {
-            return Some(i);
+/// Return the positions of a section keyword and the character after its colon.
+fn find_header(s: &[char], mut i: usize, name: &str) -> Option<(usize, usize)> {
+    while let Some(at) = find_keyword(s, i, name) {
+        i = at + name.len();
+        let colon = skip_ws(s, i);
+        if s.get(colon) == Some(&':') {
+            return Some((at, colon + 1));
         }
-        i += 1;
     }
     None
 }
@@ -361,14 +342,6 @@ fn parse_strings(sec: &[char]) -> Result<Vec<(String, Value)>, String> {
             ));
         }
         let (id, ni) = read_ident(sec, i + 1);
-        // Anonymous `$ = ...` strings get a synthetic per-rule name so they still
-        // participate in `any of them`/`all of them` (they're never referenced by
-        // name in a condition, only via `them`).
-        let id = if id.is_empty() {
-            format!("__anon{}", out.len())
-        } else {
-            sanitize_id(&id)
-        };
         i = skip_ws(sec, ni);
         if i >= sec.len() || sec[i] != '=' {
             return Err(format!("string '${id}': expected '='"));
@@ -377,6 +350,113 @@ fn parse_strings(sec: &[char]) -> Result<Vec<(String, Value)>, String> {
         let (pred, ni) = parse_string_value(sec, i, &id)?;
         out.push((id, pred));
         i = skip_ws(sec, ni);
+    }
+    Ok(out)
+}
+
+struct ImportedString {
+    raw: String,
+    alias: String,
+    predicate: Value,
+}
+
+fn reserved_alias(name: &str) -> bool {
+    name == "for"
+        || ["and", "or", "not", "of", "at", "in"]
+            .iter()
+            .any(|word| name.eq_ignore_ascii_case(word))
+}
+
+/// One namespace for user strings, generated predicates, groups, and rule references.
+struct LocalNames<'a> {
+    rule_names: &'a HashSet<String>,
+    used: HashSet<String>,
+    next_alias: usize,
+}
+
+impl LocalNames<'_> {
+    fn allocate(&mut self, preferred: String) -> String {
+        if !preferred.is_empty()
+            && !self.rule_names.contains(&preferred)
+            && self.used.insert(preferred.clone())
+        {
+            return preferred;
+        }
+        loop {
+            let candidate = format!("__yara{}", self.next_alias);
+            self.next_alias += 1;
+            if !self.rule_names.contains(&candidate) && self.used.insert(candidate.clone()) {
+                return candidate;
+            }
+        }
+    }
+}
+
+/// Reserve raw identifiers before assigning aliases so a digit-leading or anonymous
+/// string cannot overwrite a named one. Reserve rule names for bare rule references.
+fn assign_string_aliases(
+    predicates: Vec<(String, Value)>,
+    names: &mut LocalNames<'_>,
+) -> Result<Vec<ImportedString>, String> {
+    for (raw, _) in &predicates {
+        if !raw.is_empty() && !names.used.insert(raw.clone()) {
+            return Err(format!("duplicate string definition `${raw}`"));
+        }
+    }
+    Ok(predicates
+        .into_iter()
+        .enumerate()
+        .map(|(index, (raw, predicate))| {
+            let alias = match raw.as_bytes().first() {
+                None => format!("__anon{index}"),
+                Some(first) if first.is_ascii_digit() => format!("_{raw}"),
+                Some(_) if !names.rule_names.contains(&raw) && !reserved_alias(&raw) => {
+                    return ImportedString {
+                        alias: raw.clone(),
+                        raw,
+                        predicate,
+                    };
+                }
+                Some(_) => String::new(),
+            };
+            let alias = names.allocate(alias);
+            ImportedString {
+                raw,
+                alias,
+                predicate,
+            }
+        })
+        .collect())
+}
+
+fn string_alias<'a>(
+    aliases: &HashMap<&str, &'a str>,
+    raw: &str,
+    sigil: char,
+) -> Result<&'a str, String> {
+    aliases
+        .get(raw)
+        .copied()
+        .ok_or_else(|| format!("`{sigil}{raw}` references an undefined string"))
+}
+
+/// Rewrite string references inside a numeric match index while preserving its
+/// native expression text and loop variable names.
+fn alias_match_index(index: &str, aliases: &HashMap<&str, &str>) -> Result<String, String> {
+    let chars: Vec<char> = index.chars().collect();
+    let mut out = String::with_capacity(index.len());
+    let mut i = 0;
+    while let Some(&c) = chars.get(i) {
+        out.push(c);
+        i += 1;
+        if matches!(c, '#' | '@' | '!') {
+            let start = skip_ws(&chars, i);
+            let (raw, end) = read_ident(&chars, start);
+            if !raw.is_empty() {
+                out.push_str(string_alias(aliases, &raw, c)?);
+                i = end;
+            }
+        }
     }
     Ok(out)
 }
@@ -451,8 +531,7 @@ fn parse_string_value(s: &[char], i: usize, id: &str) -> Result<(Value, usize), 
             let inner: String = s[i + 1..end].iter().collect();
             let (mods, ni) = read_modifiers(s, end + 1, id)?;
             for m in &mods {
-                // hex strings only take `private`/`global` (no semantic effect here).
-                if m != "private" && m != "global" {
+                if m != "private" {
                     return Err(format!("string '${id}': unsupported hex modifier `{m}`"));
                 }
             }
@@ -634,8 +713,8 @@ fn apply_mods(p: &mut Map<String, Value>, mods: &[String], id: &str) -> Result<(
                 p.insert("base64".into(), json!(true));
                 p.insert("base64_alphabet".into(), parse_b64_alphabet(other, id)?);
             }
-            // `private`/`global` are scope hints with no matching effect — ignore.
-            "private" | "global" => {}
+            // Detection evidence contains buffer paths, without per-string match details.
+            "private" => {}
             other => {
                 return Err(format!("string '${id}': unsupported modifier `{other}`"));
             }
@@ -647,7 +726,7 @@ fn apply_mods(p: &mut Map<String, Value>, mods: &[String], id: &str) -> Result<(
 /// Apply modifiers to a `/regex/` value by inserting the corresponding DSL flags
 /// (`nocase`/`wide`/`ascii`/`fullword`) — the DSL layer does the actual widening,
 /// `ascii wide` alternation, `(?i:…)` folding, and the wide-stride `fullword`
-/// boundary, so widening lives in ONE place. `private`/`global` are scope hints.
+/// boundary, so widening lives in ONE place.
 /// An unsupported modifier (e.g. `xor`/`base64` — not valid on a YARA regex) errors.
 fn apply_regex_mods(p: &mut Map<String, Value>, mods: &[String], id: &str) -> Result<(), String> {
     for m in mods {
@@ -664,7 +743,7 @@ fn apply_regex_mods(p: &mut Map<String, Value>, mods: &[String], id: &str) -> Re
             "fullword" => {
                 p.insert("fullword".into(), json!(true));
             }
-            "private" | "global" => {}
+            "private" => {}
             other => {
                 return Err(format!(
                     "string '${id}': unsupported regex modifier `{other}`"
@@ -891,13 +970,14 @@ fn cmp_key(op: &str, is_str: bool) -> Result<&'static str, String> {
 }
 
 fn synth_field_pred(
+    names: &mut LocalNames<'_>,
     synth: &mut Vec<(String, Value)>,
     path: &str,
     op: &str,
     value: Value,
 ) -> Result<String, String> {
     let key = cmp_key(op, value.is_string())?;
-    let name = format!("__pe{}", synth.len());
+    let name = names.allocate(format!("__pe{}", synth.len()));
     let mut m = Map::new();
     m.insert("path".into(), json!(path));
     m.insert(key.into(), value);
@@ -975,6 +1055,7 @@ struct ForTerm {
 /// `Ok(None)` = not a pe-array `for` (a native integer/string-set `for`). `Err` =
 /// a pe-array `for` in an unsupported shape (rejected rather than miscompiled).
 fn try_pe_for(
+    names: &mut LocalNames<'_>,
     toks: &[CTok],
     k: usize,
     synth: &mut Vec<(String, Value)>,
@@ -1098,14 +1179,14 @@ fn try_pe_for(
         }
         let mut of = Vec::new();
         for t in &terms {
-            let nm = format!("__pe{}", synth.len());
+            let nm = names.allocate(format!("__pe{}", synth.len()));
             let mut m = Map::new();
             m.insert("buffer".into(), json!(t.leaf)); // scoped to the element by the group
             m.insert(t.key.clone(), t.val.clone());
             synth.push((nm.clone(), Value::Object(m)));
             of.push(nm);
         }
-        let grp = format!("__same{}", same.len());
+        let grp = names.allocate(format!("__same{}", same.len()));
         same.push(json!({"as": grp, "container": container, "of": of}));
         return Ok(Some((grp, body_end + 1)));
     }
@@ -1122,17 +1203,20 @@ fn try_pe_for(
     } else {
         quant.as_str()
     };
-    let mut names = Vec::new();
+    let mut term_names = Vec::new();
     for t in &terms {
-        let nm = format!("__pe{}", synth.len());
+        let nm = names.allocate(format!("__pe{}", synth.len()));
         let mut m = Map::new();
         m.insert("path".into(), json!(t.wild));
         m.insert(t.key.clone(), t.val.clone());
         m.insert("quantify".into(), json!(term_quant));
         synth.push((nm.clone(), Value::Object(m)));
-        names.push(nm);
+        term_names.push(nm);
     }
-    Ok(Some((format!("({})", names.join(" or ")), body_end + 1)))
+    Ok(Some((
+        format!("({})", term_names.join(" or ")),
+        body_end + 1,
+    )))
 }
 
 /// The module root of a field path (`pe.sections[0].name` → `pe`).
@@ -1162,6 +1246,7 @@ fn parse_call_strings(args: &str) -> Option<Vec<String>> {
 /// entry whose `dll` matches AND whose `functions` contains `func`). Returns the
 /// name to reference in the condition (a synth predicate or a same-group).
 fn lower_pe_call(
+    names: &mut LocalNames<'_>,
     path: &str,
     args: &str,
     synth: &mut Vec<(String, Value)>,
@@ -1171,11 +1256,11 @@ fn lower_pe_call(
         .ok_or_else(|| format!("`{path}(...)` — only quoted-string arguments are supported"))?;
     // Two-arg pe.imports(dll, func): correlate dll + function in the SAME entry.
     if path == "pe.imports" && strs.len() == 2 {
-        let dll = format!("__pe{}", synth.len());
+        let dll = names.allocate(format!("__pe{}", synth.len()));
         synth.push((dll.clone(), json!({"buffer": "dll", "eq": strs[0]})));
-        let func = format!("__pe{}", synth.len());
+        let func = names.allocate(format!("__pe{}", synth.len()));
         synth.push((func.clone(), json!({"buffer": "functions", "eq": strs[1]})));
-        let grp = format!("__same{}", same.len());
+        let grp = names.allocate(format!("__same{}", same.len()));
         same.push(json!({"as": grp, "container": "pe.imports", "of": [dll, func]}));
         return Ok(grp);
     }
@@ -1186,7 +1271,7 @@ fn lower_pe_call(
         "pe.imports" => return Err("`pe.imports(...)` takes one or two strings".into()),
         _ => unreachable!("lower_pe_call only handles pe.exports/pe.imports"),
     };
-    let name = format!("__pe{}", synth.len());
+    let name = names.allocate(format!("__pe{}", synth.len()));
     synth.push((
         name.clone(),
         json!({"path": arr_path, "eq": val, "quantify": "any"}),
@@ -1227,10 +1312,30 @@ struct Lowered {
 
 fn translate_condition(
     sec: &[char],
-    ids: &[String],
-    rule_names: &std::collections::HashSet<String>,
+    strings: &[ImportedString],
+    names: &mut LocalNames<'_>,
 ) -> Result<Lowered, String> {
-    let toks = tokenize_condition(sec)?;
+    let aliases: HashMap<_, _> = strings
+        .iter()
+        .filter(|s| !s.raw.is_empty())
+        .map(|s| (s.raw.as_str(), s.alias.as_str()))
+        .collect();
+    let mut toks = tokenize_condition(sec)?;
+    for tok in &mut toks {
+        let (prefix, id) = match tok {
+            CTok::Count(id) => ('#', id),
+            CTok::Offset(id, index) => {
+                *index = alias_match_index(index, &aliases)?;
+                ('@', id)
+            }
+            CTok::Length(id, index) => {
+                *index = alias_match_index(index, &aliases)?;
+                ('!', id)
+            }
+            _ => continue,
+        };
+        *id = string_alias(&aliases, id, prefix)?.to_owned();
+    }
     let mut out = String::new();
     let mut synth: Vec<(String, Value)> = Vec::new();
     let mut same: Vec<Value> = Vec::new();
@@ -1242,7 +1347,7 @@ fn translate_condition(
         if matches!(&toks[k], CTok::Word(w) if w == "for") {
             // `for <quant> v in (..) : ( pe.<arr>[v].<field> <cmp> v )` collapses to
             // one quantified wildcard-path predicate — layout-independent via `[*]`.
-            if let Some((name, nk)) = try_pe_for(&toks, k, &mut synth, &mut same)? {
+            if let Some((name, nk)) = try_pe_for(names, &toks, k, &mut synth, &mut same)? {
                 out.push_str(&name);
                 uses_pe = true;
                 k = nk;
@@ -1259,7 +1364,7 @@ fn translate_condition(
             k += 1;
             if matches!(toks.get(k), Some(CTok::Word(w)) if w == "of") {
                 k += 1;
-                let (names, nk) = parse_of_target(&toks, k, ids)?;
+                let (names, nk) = parse_of_target(&toks, k, strings, &aliases)?;
                 if names.is_empty() {
                     return Err("`for ... of` set matched no strings".into());
                 }
@@ -1320,7 +1425,7 @@ fn translate_condition(
                 if let (Some(CTok::Cmp(op)), Some(CTok::Int(n))) =
                     (toks.get(k + 1), toks.get(k + 2))
                 {
-                    let frag = filesize_fragment(op, *n, &mut synth)?;
+                    let frag = filesize_fragment(names, op, *n, &mut synth)?;
                     out.push_str(&frag);
                     k += 3;
                     continue;
@@ -1337,7 +1442,7 @@ fn translate_condition(
                 if !matches!(toks.get(k + 1), Some(CTok::Word(w)) if w == "of") {
                     return Err("expected `of` after a quantifier".into());
                 }
-                let (names, nk) = parse_of_target(&toks, k + 2, ids)?;
+                let (names, nk) = parse_of_target(&toks, k + 2, strings, &aliases)?;
                 let op = match q {
                     Quant::Any => " or ",
                     Quant::All => " and ",
@@ -1362,7 +1467,7 @@ fn translate_condition(
                     // A bare identifier naming another rule → a cross-rule reference:
                     // emit it bare so the engine's compile step rewrites it to a
                     // RuleRef (resolved against the verdict map at scan time).
-                    other if rule_names.contains(other) => {
+                    other if names.rule_names.contains(other) => {
                         out.push_str(other);
                         k += 1;
                     }
@@ -1383,7 +1488,7 @@ fn translate_condition(
                                         ))
                                     }
                                 };
-                                let name = synth_field_pred(&mut synth, &path, op, val)?;
+                                let name = synth_field_pred(names, &mut synth, &path, op, val)?;
                                 out.push_str(&name);
                                 k += 3;
                             }
@@ -1396,14 +1501,15 @@ fn translate_condition(
                                         ))
                                     }
                                 };
-                                let name = format!("__pe{}", synth.len());
+                                let name = names.allocate(format!("__pe{}", synth.len()));
                                 synth.push((name.clone(), json!({"path": path, "content": val})));
                                 out.push_str(&name);
                                 k += 3;
                             }
                             _ => {
                                 // bare boolean external
-                                let name = synth_field_pred(&mut synth, &path, "==", json!(true))?;
+                                let name =
+                                    synth_field_pred(names, &mut synth, &path, "==", json!(true))?;
                                 out.push_str(&name);
                                 k += 1;
                             }
@@ -1413,7 +1519,7 @@ fn translate_condition(
                 }
             }
             CTok::Ref(raw) => {
-                let name = sanitize_id(raw);
+                let name = string_alias(&aliases, raw, '$')?;
                 // `$id at N` → `name at N` (match at an absolute offset).
                 if matches!(toks.get(k + 1), Some(CTok::Word(w)) if w == "at") {
                     if let Some(CTok::Int(n)) = toks.get(k + 2) {
@@ -1446,11 +1552,7 @@ fn translate_condition(
                 }
             }
             CTok::Offset(id, idx) => {
-                let id = sanitize_id(id);
                 // `@id[idx] <cmp> <int>` → argon-matrix match-offset term.
-                if !ids.iter().any(|s| s == &id) {
-                    return Err(format!("`@{id}` references an undefined string"));
-                }
                 match (toks.get(k + 1), toks.get(k + 2)) {
                     (Some(CTok::Cmp(op)), Some(CTok::Int(n))) => {
                         out.push_str(&format!("@{id}[{idx}] {op} {n}"));
@@ -1463,31 +1565,21 @@ fn translate_condition(
                     }
                 }
             }
-            CTok::Length(id, idx) => {
-                let id = sanitize_id(id);
-                if !ids.iter().any(|s| s == &id) {
-                    return Err(format!("`!{id}` references an undefined string"));
+            CTok::Length(id, idx) => match (toks.get(k + 1), toks.get(k + 2)) {
+                (Some(CTok::Cmp(op)), Some(CTok::Int(n))) => {
+                    out.push_str(&format!("!{id}[{idx}] {op} {n}"));
+                    k += 3;
                 }
-                match (toks.get(k + 1), toks.get(k + 2)) {
-                    (Some(CTok::Cmp(op)), Some(CTok::Int(n))) => {
-                        out.push_str(&format!("!{id}[{idx}] {op} {n}"));
-                        k += 3;
-                    }
-                    _ => {
-                        return Err(format!(
+                _ => {
+                    return Err(format!(
                         "unsupported `!{id}` expression — only `!{id}[i]? <cmp> <int>` is handled"
                     ))
-                    }
                 }
-            }
+            },
             CTok::Count(id) => {
-                let id = sanitize_id(id);
                 // `#id <cmp> <int-expr>` → occurrence count vs an expression. A literal
                 // RHS lowers to `Condition::Count` (prefilterable); a computed RHS
                 // (`#a > #b * 4`) to a `NumCmp` (Stage-2 confirm). Both via the engine.
-                if !ids.iter().any(|s| s == &id) {
-                    return Err(format!("`#{id}` references an undefined string"));
-                }
                 match toks.get(k + 1) {
                     Some(CTok::Cmp(op)) => {
                         let op = op.clone();
@@ -1521,7 +1613,7 @@ fn translate_condition(
             CTok::Int(n) => {
                 // `N of them` / `N of ($set)` → argon-matrix `N of (name1, name2, ...)`.
                 if matches!(toks.get(k + 1), Some(CTok::Word(w)) if w == "of") {
-                    let (names, nk) = parse_of_target(&toks, k + 2, ids)?;
+                    let (names, nk) = parse_of_target(&toks, k + 2, strings, &aliases)?;
                     if names.is_empty() {
                         return Err("`of` set matched no strings".into());
                     }
@@ -1567,7 +1659,7 @@ fn translate_condition(
                             return Err("`math.entropy` supports only < <= > >= comparisons".into())
                         }
                     };
-                    let name = format!("__pe{}", synth.len());
+                    let name = names.allocate(format!("__pe{}", synth.len()));
                     synth.push((name.clone(), json!({"buffer": "*", "entropy": band})));
                     out.push_str(&name);
                     k += 3;
@@ -1589,6 +1681,7 @@ fn translate_condition(
                 // any. (Two-arg `pe.imports(dll, func)` needs same-object → deferred.)
                 if matches!(fa.path.as_str(), "pe.exports" | "pe.imports") && fa.call.is_some() {
                     let name = lower_pe_call(
+                        names,
                         &fa.path,
                         fa.call.as_deref().unwrap_or(""),
                         &mut synth,
@@ -1626,7 +1719,7 @@ fn translate_condition(
                                 ))
                             }
                         };
-                        let name = synth_field_pred(&mut synth, &fa.path, &op, val)?;
+                        let name = synth_field_pred(names, &mut synth, &fa.path, &op, val)?;
                         out.push_str(&name);
                         k += 3;
                     }
@@ -1636,7 +1729,7 @@ fn translate_condition(
                             Some(CTok::Str(s)) => s.clone(),
                             _ => return Err(format!("`{} contains` needs a string", fa.path)),
                         };
-                        let name = format!("__pe{}", synth.len());
+                        let name = names.allocate(format!("__pe{}", synth.len()));
                         synth.push((name.clone(), json!({"path": fa.path, "content": val})));
                         out.push_str(&name);
                         k += 3;
@@ -1664,7 +1757,8 @@ fn translate_condition(
                     // A bare `pe.<field>` (incl. an empty-call boolean like
                     // `pe.is_dll()` folded to `pe.is_dll`) → a truthiness test.
                     _ => {
-                        let name = synth_field_pred(&mut synth, &fa.path, "==", json!(true))?;
+                        let name =
+                            synth_field_pred(names, &mut synth, &fa.path, "==", json!(true))?;
                         out.push_str(&name);
                         k += 1;
                     }
@@ -1735,23 +1829,28 @@ fn translate_condition(
     })
 }
 
-/// Lower `filesize <cmp> n` into isdataat predicate(s) (isdataat(K) ⟺ buffer
-/// length > K), returning the condition fragment and pushing the synthesized
-/// predicate(s) into `synth`. (Over a raw file buffer the single node's length is
-/// the file size; negated forms are confirmed in Stage 2 like any negative.)
-fn filesize_fragment(op: &str, n: u64, synth: &mut Vec<(String, Value)>) -> Result<String, String> {
+/// Use a numeric comparison at zero, where an isdataat predicate cannot express
+/// length >= 0. Other thresholds use isdataat(K), which means buffer length > K.
+fn filesize_fragment(
+    names: &mut LocalNames<'_>,
+    op: &str,
+    n: u64,
+    synth: &mut Vec<(String, Value)>,
+) -> Result<String, String> {
+    let op = if op == "=" { "==" } else { op };
     let mut add = |offset: u64| -> String {
-        let name = format!("__fs{}", synth.len());
+        let name = names.allocate(format!("__fs{}", synth.len()));
         synth.push((name.clone(), json!({"buffer": "*", "isdataat": offset})));
         name
     };
     Ok(match op {
-        ">" => add(n),                                      // length > n
-        ">=" => add(n.saturating_sub(1)),                   // length > n-1
-        "<" => format!("not {}", add(n.saturating_sub(1))), // !(length > n-1)
-        "<=" => format!("not {}", add(n)),                  // !(length > n)
-        "==" | "=" => {
-            let ge = add(n.saturating_sub(1)); // length >= n
+        ">=" | "<" | "<=" | "==" if n == 0 => format!("filesize {op} 0"),
+        ">" => add(n),                        // length > n
+        ">=" => add(n - 1),                   // length > n-1
+        "<" => format!("not {}", add(n - 1)), // !(length > n-1)
+        "<=" => format!("not {}", add(n)),    // !(length > n)
+        "==" => {
+            let ge = add(n - 1); // length >= n
             let gt = add(n); // length > n
             format!("({ge} and not {gt})") // length >= n and length <= n
         }
@@ -1780,28 +1879,30 @@ fn uint_spec(name: &str) -> Option<(usize, &'static str)> {
 fn parse_of_target(
     toks: &[CTok],
     k: usize,
-    ids: &[String],
+    strings: &[ImportedString],
+    aliases: &HashMap<&str, &str>,
 ) -> Result<(Vec<String>, usize), String> {
     match toks.get(k) {
-        Some(CTok::Word(w)) if w == "them" => Ok((ids.to_vec(), k + 1)),
+        Some(CTok::Word(w)) if w == "them" => Ok((
+            strings.iter().map(|string| string.alias.clone()).collect(),
+            k + 1,
+        )),
         Some(CTok::LParen) => {
             let mut names = Vec::new();
             let mut j = k + 1;
             loop {
                 match toks.get(j) {
-                    Some(CTok::Ref(name)) => {
-                        // exact ref, optional trailing `*` wildcard (ids are sanitized,
-                        // so sanitize the ref/prefix to match — covers `$10`, `$1*`).
-                        let name = sanitize_id(name);
+                    Some(CTok::Ref(raw)) => {
                         if matches!(toks.get(j + 1), Some(CTok::Star)) {
-                            for id in ids {
-                                if id.starts_with(name.as_str()) {
-                                    names.push(id.clone());
-                                }
-                            }
+                            names.extend(
+                                strings
+                                    .iter()
+                                    .filter(|s| s.raw.starts_with(raw))
+                                    .map(|s| s.alias.clone()),
+                            );
                             j += 2;
                         } else {
-                            names.push(name);
+                            names.push(string_alias(aliases, raw, '$')?.to_owned());
                             j += 1;
                         }
                     }

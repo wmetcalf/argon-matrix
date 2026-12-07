@@ -98,3 +98,156 @@ fn nested_for_with_dollar_in_computed_range() {
     far.extend_from_slice(b"beta");
     assert!(e.scan(&d(&far)).is_empty());
 }
+
+#[test]
+fn computed_conditions_validate_local_predicate_names() {
+    let strings = r#""a":{"buffer":"*","content":"red"}"#;
+    for condition in [
+        "for any i in (0..0) : (missing)",
+        "for any i in (0..#missing) : (a)",
+        "for any of (a, missing) : ($)",
+        "for any i in (0..0) : (missing in (i..i + 1))",
+    ] {
+        let rule = format!(
+            r#"[{{"id":"r","name":"n","category":"c","severity":50,
+               "strings":{{{strings}}},"condition":"{condition}"}}]"#
+        );
+        let rejected = match parse_ruleset(&rule) {
+            Ok(rules) => RuleSet::compile(rules).is_err(),
+            Err(_) => true,
+        };
+        assert!(rejected, "{condition}");
+    }
+}
+
+#[test]
+fn none_quantifier_in_a_loop_allows_an_empty_selection() {
+    let rules = rs(r#"[{"id":"r","name":"n","category":"c","severity":50,
+        "strings":{"marker":{"buffer":"title","content":"Review"},
+                   "no_flag":{"buffer":"status","content":"Flag","quantify":"none"}},
+        "condition":"marker and for any i in (0..0) : (uint8(i) == 90 and no_flag)"}]"#);
+    let doc = Document::from_json(&serde_json::json!({"title":"Review","note":"Zebra"}));
+    assert_eq!(rules.scan(&doc).len(), 1);
+    let forbidden =
+        Document::from_json(&serde_json::json!({"title":"Review","note":"Zebra","status":"Flag"}));
+    assert!(rules.scan(&forbidden).is_empty());
+    let clean_status =
+        Document::from_json(&serde_json::json!({"title":"Review","note":"Zebra","status":"Clean"}));
+    assert_eq!(rules.scan(&clean_status).len(), 1);
+}
+
+#[test]
+fn undefined_bounds_cannot_satisfy_a_universal_loop() {
+    let rules = rs(r#"[{"id":"r","name":"n","category":"c","severity":50,
+        "strings":{"a":{"buffer":"title","content":"red"}},
+        "condition":"a and for all i in (@a[1]..@a[1]) : (uint8(i) == 90)"}]"#);
+    let doc = Document::from_json(&serde_json::json!({"title":"red","note":"red"}));
+    assert!(rules.scan(&doc).is_empty());
+}
+
+#[test]
+fn none_quantifier_can_match_the_selected_buffer_inside_a_loop() {
+    let rules = rs(r#"[{"id":"r","name":"n","category":"c","severity":50,
+        "strings":{"marker":{"buffer":"title","content":"Review"},
+                   "no_flag":{"path":"statuses[*]","content":"Flag","quantify":"none"}},
+        "condition":"marker and for any i in (0..0) : (uint8(i) == 90 and no_flag)"}]"#);
+    let doc =
+        Document::from_json(&serde_json::json!({"title":"Review","statuses":["Zebra","Flag"]}));
+    assert_eq!(rules.scan(&doc).len(), 1);
+}
+
+#[test]
+fn negated_span_comparisons_distinguish_missing_matches_from_another_buffer() {
+    for comparison in ["@a[2] < 10", "!a[2] == 3"] {
+        let rule = format!(
+            r#"[{{"id":"r","name":"n","category":"c","severity":50,
+                "strings":{{"a":{{"buffer":"payload","content":"AAA"}}}},
+                "condition":"a and for any i in (1..1) : (not ({comparison}))"}}]"#
+        );
+        let rules = rs(&rule);
+        let one = Document::from_json(&serde_json::json!({"payload":"AAA","other":"xx"}));
+        let two = Document::from_json(&serde_json::json!({"payload":"AAA AAA","other":"xx"}));
+        assert_eq!(rules.scan(&one).len(), 1, "{comparison}");
+        assert!(rules.scan(&two).is_empty(), "{comparison}");
+    }
+}
+
+#[test]
+fn zero_occurrence_index_remains_undefined_under_negation() {
+    use argon_matrix::Condition;
+
+    // The DSL rejects zero, but callers can construct the condition directly.
+    for comparison in ["@a[1] < 10", "!a[1] == 3"] {
+        let spec = format!(
+            r#"[{{"id":"r","name":"n","category":"c","severity":50,
+                "strings":{{"a":{{"buffer":"*","content":"AAA"}}}},
+                "condition":"for any i in (1..1) : (not ({comparison}))"}}]"#
+        );
+        let mut rules = parse_ruleset(&spec).unwrap();
+        let Condition::For { body, .. } = &mut rules[0].condition else {
+            panic!("expected loop");
+        };
+        let Condition::Not(span) = body.as_mut() else {
+            panic!("expected negation");
+        };
+        match span.as_mut() {
+            Condition::Offset { index, .. } | Condition::Length { index, .. } => *index = 0,
+            _ => panic!("expected span comparison"),
+        }
+        assert!(
+            RuleSet::compile(rules).unwrap().scan(&d(b"AAA")).is_empty(),
+            "{comparison}"
+        );
+    }
+}
+
+#[test]
+fn loop_limits_do_not_turn_an_undecided_loop_into_a_match_under_negation() {
+    use argon_matrix::{Config, ScanLimits};
+
+    for (inner, input) in [
+        ("for any i in (0..4) : (uint8(i) == 88)", b"....X"),
+        ("for all i in (0..4) : (uint8(i) == 46)", b"....."),
+        ("for 2 i in (0..4) : (uint8(i) == 88)", b"X...X"),
+    ] {
+        let rule = format!(
+            r#"[{{"id":"r","name":"n","category":"c","severity":50,
+                "strings":{{}},"condition":"for any j in (0..0) : (not ({inner}))"}}]"#
+        );
+        let limits = ScanLimits {
+            max_for_iterations: Some(2),
+            ..Default::default()
+        };
+        let rules = RuleSet::from_json_with(
+            &rule,
+            &Config {
+                limits,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(rules.scan(&d(input)).is_empty(), "{inner}");
+    }
+}
+
+#[test]
+fn a_capped_loop_keeps_decidable_thresholds() {
+    use argon_matrix::{Config, ScanLimits};
+
+    let rule = r#"[{"id":"r","name":"n","category":"c","severity":50,"strings":{},
+        "condition":"for any j in (0..0) : (not (for 2 i in (0..2) : (uint8(i) == 88)))"}]"#;
+    let config = Config {
+        limits: ScanLimits {
+            max_for_iterations: Some(2),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let rules = RuleSet::from_json_with(rule, &config).unwrap();
+    assert_eq!(rules.scan(&d(b"..X")).len(), 1, "too few positions remain");
+    assert!(rules.scan(&d(b"XX.")).is_empty(), "threshold already met");
+    assert!(
+        rules.scan(&d(b"X..")).is_empty(),
+        "threshold still possible"
+    );
+}

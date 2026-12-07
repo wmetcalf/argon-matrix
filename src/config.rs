@@ -118,11 +118,10 @@ pub struct ScanLimits {
     /// bounds (e.g. via `byte_extract`) could otherwise force attacker-controlled CPU;
     /// a clamp bounds it (counted in [`ScanDiagnostics`]). `None` = unlimited.
     pub max_for_iterations: Option<usize>,
-    /// Cap on the size of an enrichment callout's resolved input. An over-cap input
-    /// (notably a large FILE-backed buffer the host would read into memory) makes the
-    /// engine SKIP emitting that enrichment request rather than risk an OOM
-    /// materialization (counted in `ScanOutcome::enrich_inputs_skipped`). `None` =
-    /// unlimited.
+    /// Cap on the size of each resolved enrichment input, including context and
+    /// bound tool inputs. An input above the cap or with an unavailable size
+    /// suppresses the associated request and increments
+    /// `ScanOutcome::enrich_inputs_skipped`. `None` = unlimited.
     pub max_enrich_input_bytes: Option<usize>,
     /// Cap on the perceptual-hash BK-tree search radius (Hamming distance). A rule's
     /// `max` distance is the query radius; an excessively large one (e.g. > 24 on a

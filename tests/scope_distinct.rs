@@ -67,3 +67,27 @@ fn distinct_surfaces_in_explainer() {
     let st = e.scope.as_ref().unwrap();
     assert!(st.description.contains("distinct"), "{}", st.description);
 }
+
+#[test]
+fn anchors_with_different_excluded_records_are_evaluated() {
+    let rules = rs(
+        r#"[{"id":"distinct","name":"n","category":"c","severity":50,
+        "strings":{
+          "anchor":{"buffer":"flag","content":"Anchor"},
+          "target":{"buffer":"status","content":"Ready"}
+        },
+        "condition":"anchor and target",
+        "scope":{"from":"anchor","back":"list","distinct":true}
+    }]"#,
+    );
+    let doc = Document::from_json(&json!({"items":[
+        {"flag":"Anchor","status":"Ready"},
+        {"flag":"Anchor"}
+    ]}));
+    assert_eq!(rules.scan(&doc).len(), 1);
+    let explanation = argon_matrix::explain::explain_rule(&rules, "distinct", &doc).unwrap();
+    let trace = explanation.scope.as_ref().unwrap();
+    assert_eq!(trace.instances.len(), 2);
+    assert!(!trace.instances[0].fired);
+    assert!(trace.instances[1].fired);
+}

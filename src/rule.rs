@@ -745,29 +745,63 @@ impl Condition {
         }
     }
 
-    /// Predicate names referenced inside `NumCmp` integer expressions (`@`/`!`/`#`)
-    /// — for validation (these aren't caught by the DNF clause-name check, since a
-    /// NumCmp produces an empty, always-candidate clause).
-    pub(crate) fn numcmp_pred_refs(&self, out: &mut std::collections::BTreeSet<String>) {
+    /// Collect local predicate references evaluated within a single buffer.
+    /// The current-string placeholder is valid only inside a string loop.
+    fn buffer_pred_refs(
+        &self,
+        in_loop: bool,
+        current_string: bool,
+        out: &mut std::collections::BTreeSet<String>,
+    ) {
+        let add_name = |name: &str, out: &mut std::collections::BTreeSet<String>| {
+            if !current_string || name != "$" {
+                out.insert(name.to_owned());
+            }
+        };
+        let add_expr = |expr: &IntExpr, out: &mut std::collections::BTreeSet<String>| {
+            let mut refs = std::collections::BTreeSet::new();
+            expr.pred_refs(&mut refs);
+            if current_string {
+                refs.remove("$");
+            }
+            out.extend(refs);
+        };
         match self {
             Condition::NumCmp { lhs, rhs, .. } => {
-                lhs.pred_refs(out);
-                rhs.pred_refs(out);
+                add_expr(lhs, out);
+                add_expr(rhs, out);
             }
-            Condition::Pred(_)
-            | Condition::Count { .. }
-            | Condition::Offset { .. }
-            | Condition::Length { .. }
-            | Condition::At { .. }
-            | Condition::InRange { .. }
-            | Condition::IsSet { .. }
-            | Condition::StateCount { .. }
-            | Condition::InRangeExpr { .. }
-            | Condition::For { .. } => {}
-            Condition::RuleRef(_) => {}
-            Condition::Not(c) => c.numcmp_pred_refs(out),
-            Condition::And(v) | Condition::Or(v) => v.iter().for_each(|c| c.numcmp_pred_refs(out)),
-            Condition::NOf { of, .. } => of.iter().for_each(|c| c.numcmp_pred_refs(out)),
+            Condition::InRangeExpr { pred, lo, hi } => {
+                add_name(pred, out);
+                add_expr(lo, out);
+                add_expr(hi, out);
+            }
+            Condition::For { binding, body, .. } => match binding {
+                ForBinding::IntRange { lo, hi, .. } => {
+                    add_expr(lo, out);
+                    add_expr(hi, out);
+                    body.buffer_pred_refs(true, current_string, out);
+                }
+                ForBinding::StringSet(names) => {
+                    out.extend(names.iter().cloned());
+                    body.buffer_pred_refs(true, true, out);
+                }
+            },
+            Condition::Pred(pred)
+            | Condition::Count { pred, .. }
+            | Condition::Offset { pred, .. }
+            | Condition::Length { pred, .. }
+            | Condition::At { pred, .. }
+            | Condition::InRange { pred, .. }
+                if in_loop =>
+            {
+                add_name(pred, out)
+            }
+            Condition::Not(c) => c.buffer_pred_refs(in_loop, current_string, out),
+            Condition::And(v) | Condition::Or(v) | Condition::NOf { of: v, .. } => v
+                .iter()
+                .for_each(|c| c.buffer_pred_refs(in_loop, current_string, out)),
+            _ => {}
         }
     }
 
@@ -1676,7 +1710,6 @@ impl Rule {
         let mut dynamic = std::collections::BTreeSet::new();
         self.condition.counted_preds(&mut dynamic);
         self.condition.spanned_preds(&mut dynamic);
-        self.condition.numcmp_pred_refs(&mut dynamic);
         // `extract` expressions may reference predicates via `@`/`!`/`#` too.
         for (_, e) in &self.extract {
             e.pred_refs(&mut dynamic);
@@ -1689,6 +1722,7 @@ impl Rule {
                 ));
             }
         }
+        self.validate_buffer_contracts()?;
         match &self.scope {
             Some(Scope::Container(c)) if c.is_empty() => {
                 return Err(format!("rule '{}': scope container path is empty", self.id));
@@ -1708,6 +1742,32 @@ impl Rule {
             if flag.is_empty() {
                 return Err(format!(
                     "rule '{}': state op has an empty flag name",
+                    self.id
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_buffer_contracts(&self) -> Result<(), String> {
+        let mut buffered = std::collections::BTreeSet::new();
+        self.condition.buffer_pred_refs(false, false, &mut buffered);
+        for name in &buffered {
+            if !self
+                .predicates
+                .iter()
+                .any(|predicate| predicate.name == *name)
+            {
+                return Err(format!(
+                    "rule '{}': buffer-scoped condition references unknown predicate '{}'",
+                    self.id, name
+                ));
+            }
+        }
+        if let Some(enrichment) = &self.enrich {
+            if !enrichment.outputs.is_empty() && enrichment.contract != Contract::Json {
+                return Err(format!(
+                    "rule '{}': enrich.outputs requires contract \"json\"",
                     self.id
                 ));
             }

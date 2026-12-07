@@ -49,6 +49,13 @@ fn scan_to_json(rs: &RuleSet, doc: &Document) -> *mut c_char {
     }
 }
 
+/// Return the engine version as a borrowed, NUL-terminated string with static
+/// lifetime. The caller must treat it as read-only.
+#[no_mangle]
+pub extern "C" fn argon_matrix_version() -> *const c_char {
+    concat!(env!("CARGO_PKG_VERSION"), "\0").as_ptr().cast()
+}
+
 /// Compile a ruleset from a JSON string.
 ///
 /// On success returns a non-null opaque handle and writes null to `*err_out`.
@@ -314,7 +321,7 @@ pub unsafe extern "C" fn argon_matrix_ruleset_free(handle: *mut RuleSet) {
     unsafe { drop(Box::from_raw(handle)) };
 }
 
-/// Free a string returned by any `argon_matrix_*` function. Null is a no-op.
+/// Free an owned string returned by this API. Null is a no-op.
 ///
 /// # Safety
 /// A non-null `s` must be an owned string returned by this API. It must not be

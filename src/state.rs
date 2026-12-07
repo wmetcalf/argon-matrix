@@ -39,6 +39,8 @@ pub trait StateStore {
     }
 
     /// Whether activity for one key can be omitted without changing another key's state.
+    /// A replay with explicit timestamps may advance sequence ticks for omitted
+    /// events after it has applied all retained events.
     fn supports_key_candidacy(&self) -> bool {
         false
     }

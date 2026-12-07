@@ -428,6 +428,17 @@ mod command {
         assert_eq!(dets[0].rule_id, "up:c2");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn output_from_a_failed_command_is_rejected() {
+        let rs = RuleSet::compile(parse_ruleset(TR_RULES).unwrap()).unwrap();
+        let doc = Document::from_json(&serde_json::json!({"payload": "blob:sample"}));
+        let mut enr = CommandEnricher::new().allow("upper", "sh", ["-c", "printf EVIL_C2; exit 7"]);
+        let err = rs.scan_with_enricher(&doc, &mut enr, 4).unwrap_err();
+        assert!(matches!(err, EnrichError::ToolFailed { tool, msg }
+            if tool == "upper" && msg.contains('7')));
+    }
+
     #[test]
     fn unregistered_tool_errors() {
         let rs = RuleSet::compile(parse_ruleset(TR_RULES).unwrap()).unwrap();
@@ -459,4 +470,38 @@ mod command {
             "expected Timeout, got: {err:?}"
         );
     }
+}
+
+#[test]
+fn cache_digest_includes_tool_executor_and_contract() {
+    let doc = Document::from_json(&serde_json::json!({"payload":"BLOB:sample"}));
+    let mut req = rs().scan_enriched(&doc).enrichments.remove(0);
+    assert_eq!(req.cache_digest(), req.input_digest);
+    req.tools.push(argon_matrix::enrich::ToolSpec {
+        name: "inspect".into(),
+        description: "Inspect the supplied record".into(),
+        parameters: serde_json::json!({"type":"object"}),
+        run_tool: "first_executor".into(),
+        run_input: None,
+        run_contract: argon_matrix::Contract::Bytes,
+    });
+    let initial = req.cache_digest();
+    req.tools[0].run_tool = "second_executor".into();
+    let changed_executor = req.cache_digest();
+    assert_ne!(initial, changed_executor);
+    req.tools[0].run_contract = argon_matrix::Contract::Json;
+    assert_ne!(changed_executor, req.cache_digest());
+}
+
+#[test]
+fn programmatic_byte_contract_rejects_json_projections() {
+    let mut rules = parse_ruleset(RULES).unwrap();
+    let enrich = rules[0].enrich.as_mut().unwrap();
+    enrich.contract = argon_matrix::Contract::Bytes;
+    enrich.outputs.push(argon_matrix::rule::OutputProjection {
+        path: "status".into(),
+        as_buffer: "projected".into(),
+        decode: argon_matrix::Decode::None,
+    });
+    assert!(RuleSet::compile(rules).is_err());
 }

@@ -81,7 +81,10 @@ fn load_doc(path: &str) -> Result<Document, String> {
         Ok(Document::from_json(&v))
     } else {
         let bytes = std::fs::read(path).map_err(|e| format!("reading '{path}': {e}"))?;
-        Ok(Document::from_bytes("file.data", bytes))
+        Ok(Document::from_bytes(
+            argon_matrix::testkit::DEFAULT_BYTE_PATH,
+            bytes,
+        ))
     }
 }
 

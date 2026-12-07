@@ -145,3 +145,28 @@ fn pg_and_clause_over_array_fields() {
         )],
     );
 }
+
+#[test]
+fn pg_keeps_documents_matched_by_indexed_paths() {
+    let Some(c) = conn() else { return };
+    for (table, predicate) in [
+        ("argon_matrix_net_index_exists", r#""exists":true"#),
+        ("argon_matrix_net_index_content", r#""content":"rdp""#),
+        ("argon_matrix_net_index_eq", r#""eq":"rdp""#),
+    ] {
+        let rules = format!(
+            r#"[{{"id":"r","name":"n","category":"c","severity":50,
+            "strings":{{"m":{{"path":"sigs[0].name",{predicate}}}}},"condition":"m"}}]"#,
+        );
+        recall(
+            &c,
+            table,
+            &rules,
+            FieldMapping::identity("doc_text"),
+            &[
+                ("array", serde_json::json!({"sigs":[{"name":"rdp"}]})),
+                ("key", serde_json::json!({"sigs[0]":{"name":"rdp"}})),
+            ],
+        );
+    }
+}

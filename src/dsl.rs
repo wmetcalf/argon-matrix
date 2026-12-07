@@ -621,24 +621,28 @@ pub fn parse_ruleset(json: &str) -> Result<Vec<Rule>, DslError> {
 /// defaults + per-engine knobs like the PCRE2 JIT stack size). Accepts the same
 /// bare-array or `{ "$schema"?, "rules" }` wrapper forms as [`parse_ruleset`].
 pub fn parse_ruleset_with(json: &str, config: &Config) -> Result<Vec<Rule>, DslError> {
+    let defs = deserialize_ruleset(json)?;
+    defs.into_iter().map(|d| compile_rule(d, config)).collect()
+}
+
+pub(crate) fn deserialize_ruleset<T: serde::de::DeserializeOwned>(
+    json: &str,
+) -> Result<Vec<T>, DslError> {
     let value: serde_json::Value = serde_json::from_str(json)?;
-    let defs: Vec<RuleDef> = match value {
-        serde_json::Value::Array(_) => serde_json::from_value(value)?,
-        serde_json::Value::Object(mut map) => {
-            let rules = map.remove("rules").ok_or_else(|| {
-                DslError::Validate(
-                    "ruleset object must have a \"rules\" array (or be a bare array)".into(),
-                )
-            })?;
-            serde_json::from_value(rules)?
-        }
+    let rules = match value {
+        serde_json::Value::Array(_) => value,
+        serde_json::Value::Object(mut map) => map.remove("rules").ok_or_else(|| {
+            DslError::Validate(
+                "ruleset object must have a \"rules\" array (or be a bare array)".into(),
+            )
+        })?,
         _ => {
             return Err(DslError::Validate(
                 "ruleset must be a JSON array of rules or an object with a \"rules\" array".into(),
             ))
         }
     };
-    defs.into_iter().map(|d| compile_rule(d, config)).collect()
+    Ok(serde_json::from_value(rules)?)
 }
 
 fn compile_rule(def: RuleDef, config: &Config) -> Result<Rule, DslError> {
@@ -2018,17 +2022,29 @@ impl Parser {
     }
 
     fn parse_primary(&mut self) -> Result<Condition, DslError> {
-        // A numeric comparison led by `@`/`!`/`#` or `uintN(...)`:
-        // `@a[1] < 1024`, `#a == 3`, `uint16(0) == 0x5a4d`, `uint32(@a[i] + 4) == 16`.
+        // Look for numeric infix operators without claiming bare predicates,
+        // range predicates, state functions, or a literal N-of quantifier.
+        let next = self.toks.get(self.pos + 1);
+        let numeric_infix = matches!(
+            next,
+            Some(
+                Tok::Cmp(_)
+                    | Tok::Pipe
+                    | Tok::Caret
+                    | Tok::Amp
+                    | Tok::Shl
+                    | Tok::Shr
+                    | Tok::Plus
+                    | Tok::Minus
+                    | Tok::Star
+                    | Tok::Backslash
+                    | Tok::Percent
+            )
+        );
         let numeric_lead = match self.peek() {
-            Some(Tok::At) | Some(Tok::Bang) | Some(Tok::Hash) => true,
-            Some(Tok::Ident(w)) => {
-                let next = self.toks.get(self.pos + 1);
-                // `uintN(...)` led, OR a bare numeric atom (an extracted `Var` or
-                // `filesize`) directly compared — `len == 7`, `filesize > 1024`.
-                (uint_spec(w).is_some() && next == Some(&Tok::LParen))
-                    || (uint_spec(w).is_none() && matches!(next, Some(Tok::Cmp(_))))
-            }
+            Some(Tok::At | Tok::Bang | Tok::Hash) => true,
+            Some(Tok::Ident(w)) if uint_spec(w).is_some() => next == Some(&Tok::LParen),
+            Some(Tok::Ident(_) | Tok::Int(_)) => numeric_infix,
             _ => false,
         };
         if numeric_lead {

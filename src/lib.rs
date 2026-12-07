@@ -15,6 +15,9 @@
 //! prefilters; the JSON DSL; cross-run correlation with a pluggable store; and a
 //! C ABI (`capi`) / PyO3 (`python`) surface. See `DESIGN.md` for the full design.
 
+/// Version of the argon-matrix engine crate.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
 pub mod attack;
 pub mod config;
 pub mod contract;

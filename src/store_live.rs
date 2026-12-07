@@ -873,11 +873,10 @@ mod postgres_backend {
         fn query_keys(&self, sql: &str) -> Option<Vec<String>> {
             let mut client = self.client.lock().expect("pg client mutex");
             let rows = client.query(sql, &[]).ok()?;
-            Some(
-                rows.iter()
-                    .filter_map(|r| r.try_get::<_, String>(0).ok())
-                    .collect(),
-            )
+            rows.iter()
+                .map(|row| row.try_get::<_, String>(0))
+                .collect::<Result<_, _>>()
+                .ok()
         }
 
         /// Distinct string keys for an atom `WHERE` across every source (array join
@@ -1014,7 +1013,9 @@ mod postgres_backend {
                 }
                 .map_err(|e| format!("pg stream {}: {e}", s.table))?;
                 for row in &rows {
-                    let json: serde_json::Value = row.get(0);
+                    let json: serde_json::Value = row
+                        .try_get(0)
+                        .map_err(|error| format!("pg stream {}: {error}", s.table))?;
                     normalize_event(
                         &json,
                         &s.join_path,
@@ -1790,7 +1791,8 @@ mod sqlite_backend {
     use crate::scanner::{EventBatch, EventStream, RuleSet};
     use crate::store::{
         normalize_event, or_join, presence_candidacy, safe_corr_path, windowed_candidacy,
-        CandidateKeys, CorpusBackend, CorrelationBackend, CorrelationIr, FieldMapping, WindowCount,
+        CandidateKeys, CorpusBackend, CorrelationBackend, CorrelationIr, FieldMapping, Methodology,
+        WindowCount,
     };
 
     /// A native SQLite corpus: a table with a text id column and a TEXT column
@@ -1807,7 +1809,7 @@ mod sqlite_backend {
     /// in-process scan; [`crate::store::Methodology`] selects between them.
     ///
     /// **Safety contract:** the native UDF borrows the compiled `RuleSet` through a
-    /// raw pointer for the duration of a single `detections` call (the function is
+    /// raw pointer for the duration of a single `scan_native` call (the function is
     /// registered and removed within it). This is sound **only** under synchronous,
     /// single-threaded connection use — which the embedded `Mutex<Connection>` here
     /// guarantees. Do not reuse the underlying connection with asynchronous execution
@@ -1825,14 +1827,14 @@ mod sqlite_backend {
     /// A raw pointer to the borrowed [`RuleSet`], moved into the `'static` UDF
     /// closure that `rusqlite` requires. `RuleSet` is neither `Clone` nor cheaply
     /// ownable, so it cannot be moved/`Arc`'d into the closure; the pointer is the
-    /// safe-in-practice alternative (see the SAFETY note on `detections`).
+    /// safe-in-practice alternative (see the SAFETY note on `scan_native`).
     struct RsPtr(*const RuleSet);
     // SAFETY: the pointer is only dereferenced inside the UDF, which SQLite calls
-    // synchronously while the `SELECT` in `detections` is stepping. The function
-    // is registered and removed within that same `detections` call (the `FnGuard`
+    // synchronously while the `SELECT` in `scan_native` is stepping. The function
+    // is registered and removed within that same `scan_native` call (the `FnGuard`
     // removes it on scope exit, including on panic/early return), during which
     // `rs` is borrowed and therefore alive. The pointer is never observed by any
-    // thread once `detections` returns.
+    // thread once `scan_native` returns.
     unsafe impl Send for RsPtr {}
     unsafe impl Sync for RsPtr {}
 
@@ -1846,7 +1848,7 @@ mod sqlite_backend {
         }
     }
 
-    /// Removes the registered UDF when `detections` returns, so the raw pointer it
+    /// Removes the registered UDF when `scan_native` returns, so the raw pointer it
     /// captured can never be invoked after `rs`'s borrow ends.
     struct FnGuard<'c> {
         conn: &'c Connection,
@@ -1854,7 +1856,7 @@ mod sqlite_backend {
     }
     impl Drop for FnGuard<'_> {
         fn drop(&mut self) {
-            let _ = self.conn.remove_function(self.name, 1);
+            let _ = self.conn.remove_function(self.name, 2);
         }
     }
 
@@ -1924,16 +1926,20 @@ mod sqlite_backend {
             if ids.is_empty() {
                 return Vec::new();
             }
-            let placeholders = vec!["?"; ids.len()].join(",");
+            // A single array parameter keeps the query within SQLite's variable
+            // limit regardless of how many distinct IDs candidacy produced.
             let sql = format!(
-                "SELECT {}, {} FROM {} WHERE {} IN ({})",
-                self.id_col, self.doc_col, self.table, self.id_col, placeholders
+                "SELECT {}, {} FROM {} WHERE {} IN (SELECT value FROM json_each(?1))",
+                self.id_col, self.doc_col, self.table, self.id_col
             );
+            let Ok(ids_json) = serde_json::to_string(ids) else {
+                return Vec::new();
+            };
             let conn = self.conn.lock().expect("sqlite conn mutex");
             let Ok(mut stmt) = conn.prepare(&sql) else {
                 return Vec::new();
             };
-            let rows = stmt.query_map(params_from_iter(ids.iter()), |row| {
+            let rows = stmt.query_map([ids_json], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
             });
             let Ok(rows) = rows else {
@@ -1969,51 +1975,118 @@ mod sqlite_backend {
         /// in-process scan.
         fn detections(&self, rs: &RuleSet) -> Option<Vec<Detection>> {
             let conn = self.conn.lock().ok()?;
+            self.scan_native(&conn, rs, false).ok()
+        }
+    }
 
-            // SAFETY: `RsPtr` is dereferenced only by `am_match`, which SQLite
-            // invokes synchronously while the `SELECT` below steps; `_guard`
-            // removes `am_match` before this function returns (even on panic), and
-            // `rs` is borrowed for the whole call, so the pointer is always valid
-            // when used and never reachable afterwards.
+    impl SqliteBackend {
+        /// Scan a single SQLite read snapshot, surfacing query, row, JSON decode
+        /// and structured flattening errors. The legacy [`crate::store::StoreScanner`]
+        /// interface is best-effort. Both checked methodologies use the same
+        /// matcher. `Auto` and `Native` use SQLite's native filter.
+        pub fn scan_checked(
+            &self,
+            rules: &RuleSet,
+            methodology: Methodology,
+        ) -> Result<Vec<Detection>, String> {
+            let conn = self.conn.lock().map_err(|error| error.to_string())?;
+            match methodology {
+                Methodology::Generic => {
+                    let sql = format!(
+                        "SELECT {}, {} FROM {}",
+                        self.id_col, self.doc_col, self.table
+                    );
+                    Self::scan_rows(&conn, &sql, rules, true)
+                }
+                Methodology::Auto | Methodology::Native => self.scan_native(&conn, rules, true),
+            }
+        }
+
+        fn scan_native(
+            &self,
+            conn: &Connection,
+            rs: &RuleSet,
+            checked: bool,
+        ) -> Result<Vec<Detection>, String> {
+            // SAFETY: SQLite calls `am_match` synchronously. _guard removes it
+            // before this function returns, while rs is still borrowed.
             let ptr = RsPtr(rs as *const RuleSet);
             conn.create_scalar_function(
                 "am_match",
-                1,
+                2,
                 FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
                 move |ctx| {
-                    let doc_text = ctx.get::<String>(0)?;
+                    // Keep unreadable IDs in the result so scan_rows reports the
+                    // same decoding error even when the document has no matches.
+                    if checked && ctx.get_raw(0).as_str().is_err() {
+                        return Ok(1_i64);
+                    }
+                    let doc_text = ctx.get::<String>(1)?;
                     let rs: &RuleSet = unsafe { ptr.rules() };
                     let hit = match serde_json::from_str::<serde_json::Value>(&doc_text) {
-                        Ok(v) => !rs.scan(&Document::from_json(&v)).is_empty(),
-                        // Unparseable text → treat as a candidate (over-select);
-                        // the authoritative Rust-side rescan parses it identically
-                        // and decides. Recall-safe.
+                        Ok(v) => {
+                            let doc = Document::from_json(&v);
+                            (checked && doc.flatten_truncations() != 0) || !rs.scan(&doc).is_empty()
+                        }
+                        // Pass invalid JSON to the Rust scan so it can report the row.
                         Err(_) => true,
                     };
                     Ok(hit as i64)
                 },
             )
-            .ok()?;
+            .map_err(|error| error.to_string())?;
             let _guard = FnGuard {
-                conn: &conn,
+                conn,
                 name: "am_match",
             };
 
-            // No LIMIT: the AUTHORITATIVE native path must equal a full scan, so it
-            // may not cap (an unordered LIMIT would silently drop matching rows).
+            // Legacy native detections depend only on the document. A placeholder
+            // keeps row decoding independent of that row's stored ID.
+            let id = if checked { self.id_col.as_str() } else { "''" };
             let sql = format!(
-                "SELECT {}, {} FROM {} WHERE am_match({}) = 1",
-                self.id_col, self.doc_col, self.table, self.doc_col
+                "SELECT {id}, {doc} FROM {table} WHERE am_match({id}, {doc}) = 1",
+                doc = self.doc_col,
+                table = self.table,
             );
-            let mut stmt = conn.prepare(&sql).ok()?;
-            let rows = stmt.query_map([], |row| row.get::<_, String>(1)).ok()?;
+            Self::scan_rows(conn, &sql, rs, checked)
+        }
+
+        fn scan_rows(
+            conn: &Connection,
+            sql: &str,
+            rs: &RuleSet,
+            checked: bool,
+        ) -> Result<Vec<Detection>, String> {
+            let mut stmt = conn.prepare(sql).map_err(|error| error.to_string())?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .map_err(|error| error.to_string())?;
             let mut out = Vec::new();
-            for doc_text in rows.flatten() {
-                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&doc_text) {
-                    out.extend(rs.scan(&Document::from_json(&v)));
+            for row in rows {
+                let (id, doc_text) = match row {
+                    Ok(row) => row,
+                    Err(error) if checked => return Err(error.to_string()),
+                    Err(_) => continue,
+                };
+                let doc = match serde_json::from_str::<serde_json::Value>(&doc_text) {
+                    Ok(v) => Document::from_json(&v),
+                    Err(error) if checked => {
+                        return Err(format!("invalid JSON for SQLite document {id:?}: {error}"))
+                    }
+                    Err(_) => continue,
+                };
+                if checked {
+                    out.extend(
+                        rs.scan_checked(&doc)
+                            .map_err(|error| format!("SQLite document {id:?}: {error}"))?,
+                    );
+                } else {
+                    out.extend(rs.scan(&doc));
                 }
             }
-            Some(out)
+            Ok(out)
         }
     }
 
@@ -2099,7 +2172,7 @@ mod sqlite_backend {
             match or_join(
                 r.fields
                     .iter()
-                    .map(|f| format!("{} IS NOT NULL", jx(f)))
+                    .map(|f| format!("json_type(doc, '$.{f}') IS NOT NULL"))
                     .collect(),
             ) {
                 Some(t) => terms.push(t),
@@ -2185,7 +2258,8 @@ mod sqlite_backend {
             let conn = self.conn.lock().expect("sqlite conn mutex");
             let mut stmt = conn.prepare(sql).ok()?;
             let rows = stmt.query_map([], |r| r.get::<_, Option<String>>(0)).ok()?;
-            Some(rows.flatten().flatten().collect())
+            let keys: rusqlite::Result<Vec<Option<String>>> = rows.collect();
+            Some(keys.ok()?.into_iter().flatten().collect())
         }
 
         fn keys_for_where(&self, where_sql: &str) -> Option<BTreeSet<String>> {
@@ -2342,16 +2416,18 @@ mod sqlite_backend {
                 for doc_text in rows {
                     let doc_text =
                         doc_text.map_err(|e| format!("sqlite stream {}: {e}", s.table))?;
-                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&doc_text) {
-                        normalize_event(
-                            &v,
-                            &s.join_path,
-                            &s.ts_path,
-                            &self.key_field,
-                            &self.ts_field,
-                            &mut flat,
-                        );
-                    }
+                    let value =
+                        serde_json::from_str::<serde_json::Value>(&doc_text).map_err(|error| {
+                            format!("sqlite stream {}: invalid JSON: {error}", s.table)
+                        })?;
+                    normalize_event(
+                        &value,
+                        &s.join_path,
+                        &s.ts_path,
+                        &self.key_field,
+                        &self.ts_field,
+                        &mut flat,
+                    );
                 }
             }
             Ok(Box::new(EventBatch::sorted_by_ts(

@@ -481,9 +481,9 @@ fn exists_term(sel: &Selector) -> String {
             "doc @? {}",
             sql_str(&format!("$.**.{}", jsonpath_member(b)))
         ),
-        // A wildcard path has no single jsonpath here; widen to presence-anywhere
-        // (recall-safe — Stage 2's glob match confirms the exact slots).
-        Selector::Path(p) if p.contains("[*]") => "TRUE".to_string(),
+        // A flattened path with brackets can represent an array index or a
+        // literal member name. Let the engine resolve either representation.
+        Selector::Path(p) if p.contains('[') => "TRUE".to_string(),
         Selector::Path(p) => {
             let path: String = p
                 .split('.')
@@ -519,6 +519,11 @@ fn jsonpath_str(s: &str) -> String {
 /// OR a field reached *through* an array of objects — unlike `@>`/`(doc #>> path)`,
 /// which silently miss those. The whole jsonpath is SQL-string-escaped.
 fn jsonpath_exists(field: &str, pred: &str) -> String {
+    // Quoting a flattened array path as a JSON member drops real array nodes.
+    // Interpreting brackets only as indices would drop literal member names.
+    if field.contains('[') {
+        return "TRUE".to_string();
+    }
     let jp = format!("{} ? ({pred})", jsonpath_path(field));
     format!("jsonb_path_exists(doc, {})", sql_str(&jp))
 }
@@ -1309,15 +1314,14 @@ impl RuleSet {
     /// candidate keys (preferring the tighter window-count candidacy when the backend
     /// supports it) and replay only those keys' events; otherwise stream them all.
     /// Window counts require empty flag history, and filtering keys requires
-    /// independent per-key state and usable timestamps on the replayed events.
-    /// Either way the verdict is decided by the unchanged
-    /// [`try_scan_stream`](Self::try_scan_stream) → `scan_stateful`, so a pushdown run and a
-    /// full in-process stream emit identical detections.
+    /// independent per-key state, usable timestamps on the replayed events, and
+    /// an exact full event count so later batches can use sequence timestamps.
+    /// Both replays evaluate retained documents through [`Self::scan_stateful`].
+    /// A successful pushdown run and a full replay emit identical detections.
     ///
-    /// `Err` if the backend can't fetch the events completely (a `stream` failure):
-    /// the scan would be incomplete, so the incompleteness is surfaced rather than
-    /// returning a silently-partial (under-)detection set. A *candidacy* error, by
-    /// contrast, is recoverable — it falls back to the full stream.
+    /// Returns `Err` if the backend cannot read the replay completely. Restart
+    /// with a fresh stream and state to retry after a read failure. A candidacy
+    /// failure uses the full stream.
     pub fn scan_stream_pushdown<B: CorrelationBackend>(
         &self,
         backend: &B,
@@ -1330,22 +1334,38 @@ impl RuleSet {
                 selectors.push(selector);
             }
         }
-        // Prefer windowed candidacy, else key-presence. `None` from either (a runtime
-        // store error) → stream the full set: degrade to "scan more", never "miss".
-        let keys = if ir.prune && store.supports_key_candidacy() && backend.prunable(&ir) {
-            let presence = backend.candidate_keys(&ir);
-            if store.starts_without_flag_history() && backend.window_clock_matches(&selectors) {
-                self.retain_state_writers(&ir, backend.candidate_keys_windowed(&ir), presence)
-            } else {
-                presence
-            }
+        let total = if ir.prune && store.supports_key_candidacy() && backend.prunable(&ir) {
+            backend.replay_event_count()
         } else {
             None
         };
-        if let Some(keys) = &keys {
-            let mut stream = backend.stream(Some(keys))?;
-            if stream.has_explicit_timestamps(&selectors) {
-                return self.try_scan_stream(&mut stream, store);
+        if let Some(total) = total {
+            let presence = backend.candidate_keys(&ir);
+            let keys = if store.starts_without_flag_history()
+                && backend.window_clock_matches(&selectors)
+            {
+                self.retain_state_writers(&ir, backend.candidate_keys_windowed(&ir), presence)
+            } else {
+                presence
+            };
+            if let Some(keys) = &keys {
+                let mut stream = backend.stream(Some(keys))?;
+                if stream.has_explicit_timestamps(&selectors) {
+                    let mut remaining = total;
+                    let mut detections = Vec::new();
+                    while let Some(doc) = stream.try_next_event()? {
+                        remaining = remaining.checked_sub(1).ok_or_else(|| {
+                            "filtered correlation replay exceeded its full event count".to_string()
+                        })?;
+                        detections.extend(self.scan_stateful(&doc, store));
+                    }
+                    // Explicit timestamps make the skipped ticks irrelevant within
+                    // this replay. A subsequent replay may need them for fallback.
+                    for _ in 0..remaining {
+                        store.next_seq();
+                    }
+                    return Ok(detections);
+                }
             }
         }
         self.try_scan_stream(&mut backend.stream(None)?, store)
@@ -1447,6 +1467,12 @@ pub trait CorrelationBackend {
     /// INCOMPLETE, so the driver surfaces the error instead of running over a
     /// silently-truncated stream and emitting partial (under-)detections.
     fn stream(&self, keys: Option<&CandidateKeys>) -> Result<Box<dyn EventStream>, String>;
+    /// Exact size of the unfiltered, normalized event stream when this backend
+    /// can guarantee the same event set across counting, candidacy and replay.
+    /// With no count the driver streams all events to preserve sequence ticks.
+    fn replay_event_count(&self) -> Option<usize> {
+        None
+    }
     /// Tighter window-count candidacy (Phase 2): keys meeting each consuming rule's
     /// necessary `count(flag,within) >= N` lower bounds, counting producer-atom
     /// matches per key in a trailing window. `None` = no in-backend windowing OR a
@@ -1483,6 +1509,9 @@ pub trait CorrelationBackend {
 impl CorrelationBackend for Box<dyn CorrelationBackend> {
     fn candidate_keys(&self, ir: &CorrelationIr) -> Option<CandidateKeys> {
         (**self).candidate_keys(ir)
+    }
+    fn replay_event_count(&self) -> Option<usize> {
+        (**self).replay_event_count()
     }
     fn candidate_keys_windowed(&self, ir: &CorrelationIr) -> Option<CandidateKeys> {
         (**self).candidate_keys_windowed(ir)
@@ -1619,6 +1648,10 @@ impl CorrelationBackend for MemoryEventStore {
         presence_candidacy(ir, |r| Some(self.atom_keys(&r.ir, &r.key)))
     }
 
+    fn replay_event_count(&self) -> Option<usize> {
+        Some(self.events.len())
+    }
+
     fn candidate_keys_windowed(&self, ir: &CorrelationIr) -> Option<CandidateKeys> {
         windowed_candidacy(
             ir,
@@ -1723,6 +1756,9 @@ impl CorrelationBackend for MultiSourceEventStore {
     fn candidate_keys(&self, ir: &CorrelationIr) -> Option<CandidateKeys> {
         self.inner.candidate_keys(ir)
     }
+    fn replay_event_count(&self) -> Option<usize> {
+        self.inner.replay_event_count()
+    }
     fn candidate_keys_windowed(&self, ir: &CorrelationIr) -> Option<CandidateKeys> {
         self.inner.candidate_keys_windowed(ir)
     }
@@ -1762,6 +1798,12 @@ impl CompositeCorrelationBackend {
 }
 
 impl CorrelationBackend for CompositeCorrelationBackend {
+    fn replay_event_count(&self) -> Option<usize> {
+        self.children.iter().try_fold(0usize, |count, child| {
+            count.checked_add(child.replay_event_count()?)
+        })
+    }
+
     fn candidate_keys(&self, ir: &CorrelationIr) -> Option<CandidateKeys> {
         let mut per_rule: Vec<(Vec<Selector>, BTreeSet<String>)> = ir
             .rules

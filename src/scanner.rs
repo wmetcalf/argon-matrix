@@ -6,7 +6,8 @@
 //! candidates). Stage 2 — full eval: each candidate's predicates + boolean
 //! condition are evaluated, and a [`Detection`] is emitted on a match.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{self, Read};
 
 use crate::config::Config;
@@ -27,6 +28,8 @@ pub enum CompileError {
     Mpm(String),
     #[error("capture graph: {0}")]
     Captures(String),
+    #[error("invalid rule: {0}")]
+    InvalidRule(String),
     #[error("cross-rule reference: {0}")]
     RuleRefs(String),
     #[error("duplicate rule id '{0}' (rule ids must be unique)")]
@@ -215,6 +218,10 @@ impl RuleSet {
 
     /// Compile rules, selecting the MPM backend from `config`.
     pub fn compile_with(rules: Vec<Rule>, config: &Config) -> Result<Self, CompileError> {
+        for rule in &rules {
+            rule.validate_buffer_contracts()
+                .map_err(CompileError::InvalidRule)?;
+        }
         // Resolve cross-rule references BEFORE the prefilter is built: a bare
         // condition identifier that names another rule (not a local predicate or
         // same-group) becomes a `Condition::RuleRef`. A genuinely-unknown name is an
@@ -416,7 +423,8 @@ impl RuleSet {
     /// Rules that need whole-input context, such as whole-word matches,
     /// anchored regexes, or occurrence counts, buffer the complete input and
     /// scan it once. With `max_node_bytes` configured, that path returns an
-    /// error if the input exceeds the limit.
+    /// error if the input exceeds the limit. Windowed scans return an error if
+    /// any window including its overlap exceeds the limit.
     pub fn scan_reader<R: Read>(
         &self,
         name: &str,
@@ -459,6 +467,16 @@ impl RuleSet {
             }
             let mut window = std::mem::take(&mut carry);
             window.extend_from_slice(&buf[..n]);
+            if self
+                .limits
+                .max_node_bytes
+                .is_some_and(|max| window.len() > max)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "scan window exceeds max_node_bytes",
+                ));
+            }
             let doc = Document::from_bytes(name, window.clone());
             for d in self.scan_with(&doc, &mut scratch) {
                 fired.insert(d.rule_id);
@@ -883,18 +901,16 @@ impl RuleSet {
             // and `from` is forced satisfied.
             Some(Scope::Anchored(a)) => {
                 let force = a.distinct.then_some(a.from.as_str());
-                let mut seen: Vec<String> = Vec::new();
-                let mut tried_root = false;
+                let mut seen = std::collections::HashSet::new();
                 'anchors: for ap in self.anchor_paths(ri, &a.from, doc) {
                     let exclude = a.distinct.then(|| nearest_record(&ap).map(str::to_string));
                     let exclude = exclude.flatten();
                     let dets = match resolve_scope(&ap, &a.back, a.on_missing) {
                         Resolved::Skip => continue 'anchors,
                         Resolved::Root => {
-                            if tried_root {
+                            if !seen.insert((None, exclude.clone())) {
                                 continue 'anchors;
                             }
-                            tried_root = true;
                             // Whole-doc scope; only materialize a NodeScope when
                             // `distinct` needs to carry the record exclusion (else
                             // `None` keeps same-groups working at root).
@@ -906,10 +922,9 @@ impl RuleSet {
                             self.eval_candidate(ri, doc, ns, force, issets, state_counts, fired)
                         }
                         Resolved::Prefix(s) => {
-                            if seen.contains(&s) {
+                            if !seen.insert((Some(s.clone()), exclude.clone())) {
                                 continue 'anchors;
                             }
-                            seen.push(s.clone());
                             self.eval_candidate(
                                 ri,
                                 doc,
@@ -1074,14 +1089,20 @@ impl RuleSet {
             }
             results.push((g.name.as_str(), ok));
         }
+        let buffer_facts = BufferFacts {
+            doc,
+            scope,
+            results: &results,
+            derived: &derived,
+            selections: RefCell::new(HashMap::new()),
+        };
         // Resolver for computed-offset numeric comparisons (NumCmp), evaluated
-        // existentially over the document's buffers. Never called when the rule has
-        // no NumCmp; harmless to always supply.
-        let numcmp =
-            |lhs: &IntExpr, op: CmpOp, rhs: &IntExpr| self.numcmp_holds(doc, rule, lhs, op, rhs);
-        // Resolver for buffer-scoped nodes (`for` / `InRangeExpr`): existential over
-        // the document's buffers, with the node evaluated in each buffer.
-        let eval_buf = |node: &crate::rule::Condition| self.eval_buf_existential(doc, rule, node);
+        // existentially over the buffers available to this scope.
+        let numcmp = |lhs: &IntExpr, op: CmpOp, rhs: &IntExpr| {
+            self.numcmp_holds(&buffer_facts, rule, lhs, op, rhs)
+        };
+        // Evaluate each buffer-scoped node within a single in-scope buffer.
+        let eval_buf = |node: &Condition| self.eval_buf_existential(&buffer_facts, rule, node);
         // Resolver for `Condition::RuleRef`: did the referenced rule fire on this
         // document? `fired` is indexed by rule; an unknown id / out-of-range ⇒ false.
         let rule_fired = |name: &str| {
@@ -1163,7 +1184,7 @@ impl RuleSet {
             Some(Scope::Anchored(a)) => {
                 let force = a.distinct.then_some(a.from.as_str());
                 let mut instances = Vec::new();
-                let mut seen: Vec<String> = Vec::new();
+                let mut seen = std::collections::HashSet::new();
                 for ap in self.anchor_paths(ri, &a.from, doc) {
                     let exclude = a
                         .distinct
@@ -1190,7 +1211,7 @@ impl RuleSet {
                             });
                         }
                         Resolved::Prefix(s) => {
-                            if seen.contains(&s) {
+                            if !seen.insert((s.clone(), exclude.clone())) {
                                 continue;
                             }
                             let ns = NodeScope {
@@ -1205,7 +1226,6 @@ impl RuleSet {
                                     .eval_candidate(ri, doc, Some(ns), force, &[], &[], &[])
                                     .is_empty(),
                             });
-                            seen.push(s);
                         }
                     }
                 }
@@ -1259,31 +1279,21 @@ impl RuleSet {
     /// of bytes), no format parsing.
     fn numcmp_holds(
         &self,
-        doc: &Document,
+        facts: &BufferFacts<'_>,
         rule: &Rule,
         lhs: &IntExpr,
         op: CmpOp,
         rhs: &IntExpr,
     ) -> bool {
         let max_bytes = self.limits.max_node_bytes;
-        for n in &doc.nodes {
+        for n in &facts.doc.nodes {
             let Some(bytes) = n.value.as_bytes() else {
                 continue;
             };
-            if node_over_limit(n, max_bytes) {
+            if node_over_limit(n, max_bytes) || facts.scope.is_some_and(|s| !s.contains(&n.path)) {
                 continue;
             }
-            // Per-buffer span resolver: predicate name → sorted (offset, length).
-            let spans = |name: &str| -> Vec<(usize, usize)> {
-                match rule.predicates.iter().find(|p| p.name == name) {
-                    Some(p) => {
-                        let mut s = p.matcher.match_spans(&n.value);
-                        s.sort_by_key(|(o, _)| *o);
-                        s
-                    }
-                    None => Vec::new(),
-                }
-            };
+            let spans = buffer_spans(rule, n, facts);
             // Named extractions (byte_extract/byte_math) bound for THIS buffer, in
             // scope as `Var`s for the comparison.
             let vars = extract_vars(rule, bytes, &spans);
@@ -1301,13 +1311,18 @@ impl RuleSet {
 
     /// Evaluate a buffer-scoped node (`for` / `InRangeExpr`) existentially over the
     /// document's buffers: true iff SOME node-with-bytes satisfies it.
-    fn eval_buf_existential(&self, doc: &Document, rule: &Rule, node_cond: &Condition) -> bool {
+    fn eval_buf_existential(
+        &self,
+        facts: &BufferFacts<'_>,
+        rule: &Rule,
+        node_cond: &Condition,
+    ) -> bool {
         let max_bytes = self.limits.max_node_bytes;
-        doc.nodes.iter().any(|n| {
+        facts.doc.nodes.iter().any(|n| {
             let Some(bytes) = n.value.as_bytes() else {
                 return false;
             };
-            if node_over_limit(n, max_bytes) {
+            if node_over_limit(n, max_bytes) || facts.scope.is_some_and(|s| !s.contains(&n.path)) {
                 return false;
             }
             // Seed named extractions for this buffer so `for`/`InRangeExpr` bodies
@@ -1315,9 +1330,9 @@ impl RuleSet {
             let vars = if rule.extract.is_empty() {
                 Vec::new()
             } else {
-                extract_vars(rule, bytes, &buffer_spans(rule, n))
+                extract_vars(rule, bytes, &buffer_spans(rule, n, facts))
             };
-            self.eval_cond_buf(node_cond, rule, n, &vars, None)
+            self.eval_cond_buf(node_cond, rule, n, &vars, None, facts) == Some(true)
         })
     }
 
@@ -1332,100 +1347,98 @@ impl RuleSet {
         node: &Node,
         vars: &[(String, i64)],
         cur: Option<&str>,
-    ) -> bool {
+        facts: &BufferFacts<'_>,
+    ) -> Option<bool> {
         let bytes = node.value.as_bytes().unwrap_or(&[]);
-        let resolve = |name: &str| -> String {
-            if name == "$" {
-                cur.unwrap_or("").to_string()
+        let spans_for_node = buffer_spans(rule, node, facts);
+        let spans = |name: &str| spans_for_node(if name == "$" { cur.unwrap_or("") } else { name });
+        let pred_matches = |name: &str| {
+            let name = if name == "$" { cur.unwrap_or("") } else { name };
+            let pred = rule.predicates.iter().find(|p| p.name == name)?;
+            if pred.selector.matches(node) {
+                Some(pred.eval_nodes(&[node]).0)
+            } else if matches!(pred.quant, Quant::None) {
+                // On other buffers, an absence test must account for the actual
+                // selected buffers rather than assume the current node is clean.
+                facts
+                    .results
+                    .iter()
+                    .find_map(|(key, value)| (*key == name).then_some(*value))
+            } else if facts.selection_in_scope(pred) {
+                None
             } else {
-                name.to_string()
+                Some(pred.eval_nodes(&[]).0)
             }
         };
-        let spans = |name: &str| -> Vec<(usize, usize)> {
-            let nm = resolve(name);
-            match rule.predicates.iter().find(|p| p.name == nm) {
-                Some(p) => {
-                    let mut s = p.matcher.match_spans(&node.value);
-                    s.sort_by_key(|(o, _)| *o);
-                    s
-                }
-                None => Vec::new(),
-            }
-        };
-        let pred_matches = |name: &str| -> bool {
-            let nm = resolve(name);
-            rule.predicates
-                .iter()
-                .find(|p| p.name == nm)
-                .is_some_and(|p| p.eval_nodes(&[node]).0)
-        };
+        let eval = |c| self.eval_cond_buf(c, rule, node, vars, cur, facts);
         match cond {
             Condition::Pred(name) => pred_matches(name),
-            Condition::And(v) => v
-                .iter()
-                .all(|c| self.eval_cond_buf(c, rule, node, vars, cur)),
-            Condition::Or(v) => v
-                .iter()
-                .any(|c| self.eval_cond_buf(c, rule, node, vars, cur)),
-            Condition::Not(c) => !self.eval_cond_buf(c, rule, node, vars, cur),
-            Condition::NOf { need, of } => {
-                of.iter()
-                    .filter(|c| self.eval_cond_buf(c, rule, node, vars, cur))
-                    .count()
-                    >= *need
-            }
+            Condition::And(v) => buffer_threshold(v.len(), v.len(), v.iter().map(eval)),
+            Condition::Or(v) => buffer_threshold(v.len(), 1, v.iter().map(eval)),
+            Condition::Not(c) => eval(c.as_ref()).map(|value| !value),
+            Condition::NOf { need, of } => buffer_threshold(of.len(), *need, of.iter().map(eval)),
             Condition::Count { pred, op, value } => {
-                cmp_i64(spans(pred).len() as i64, *op, *value as i64)
+                Some(cmp_i64(spans(pred)?.len() as i64, *op, *value as i64))
             }
             Condition::Offset {
                 pred,
                 index,
                 op,
                 value,
-            } => index
-                .checked_sub(1)
-                .and_then(|i| spans(pred).get(i).copied())
-                .is_some_and(|(o, _)| cmp_i64(o as i64, *op, *value as i64)),
+            } => {
+                let i = index.checked_sub(1)?;
+                Some(
+                    spans(pred)?
+                        .get(i)
+                        .is_some_and(|&(offset, _)| cmp_i64(offset as i64, *op, *value as i64)),
+                )
+            }
             Condition::Length {
                 pred,
                 index,
                 op,
                 value,
-            } => index
-                .checked_sub(1)
-                .and_then(|i| spans(pred).get(i).copied())
-                .is_some_and(|(_, l)| cmp_i64(l as i64, *op, *value as i64)),
-            Condition::At { pred, offset } => spans(pred).iter().any(|(o, _)| *o as u64 == *offset),
-            Condition::InRange { pred, lo, hi } => spans(pred)
-                .iter()
-                .any(|(o, _)| *o as u64 >= *lo && *o as u64 <= *hi),
+            } => {
+                let i = index.checked_sub(1)?;
+                Some(
+                    spans(pred)?
+                        .get(i)
+                        .is_some_and(|&(_, len)| cmp_i64(len as i64, *op, *value as i64)),
+                )
+            }
+            Condition::At { pred, offset } => {
+                Some(spans(pred)?.iter().any(|(o, _)| *o as u64 == *offset))
+            }
+            Condition::InRange { pred, lo, hi } => Some(
+                spans(pred)?
+                    .iter()
+                    .any(|(o, _)| *o as u64 >= *lo && *o as u64 <= *hi),
+            ),
             Condition::InRangeExpr { pred, lo, hi } => {
-                let lo = eval_int(lo, bytes, &spans, vars);
-                let hi = eval_int(hi, bytes, &spans, vars);
-                match (lo, hi) {
-                    (Some(lo), Some(hi)) => spans(pred)
+                let lo = eval_int(lo, bytes, &spans, vars)?;
+                let hi = eval_int(hi, bytes, &spans, vars)?;
+                Some(
+                    spans(pred)?
                         .iter()
                         .any(|(o, _)| *o as i64 >= lo && *o as i64 <= hi),
-                    _ => false,
-                }
+                )
             }
-            Condition::NumCmp { lhs, op, rhs } => {
-                match (
-                    eval_int(lhs, bytes, &spans, vars),
-                    eval_int(rhs, bytes, &spans, vars),
-                ) {
-                    (Some(l), Some(r)) => cmp_i64(l, *op, r),
-                    _ => false,
-                }
-            }
+            Condition::NumCmp { lhs, op, rhs } => Some(cmp_i64(
+                eval_int(lhs, bytes, &spans, vars)?,
+                *op,
+                eval_int(rhs, bytes, &spans, vars)?,
+            )),
             Condition::For {
                 quant,
                 binding,
                 body,
-            } => self.eval_for_in_buf(quant, binding, body, rule, node, vars, cur, &spans, bytes),
-            // Correlation state and cross-rule refs have no meaning in a buffer/for
-            // context (the for body is buffer-scoped; the verdict map isn't here).
-            Condition::IsSet { .. } | Condition::StateCount { .. } | Condition::RuleRef(_) => false,
+            } => self.eval_for_in_buf(
+                quant, binding, body, rule, node, vars, cur, &spans, bytes, facts,
+            ),
+            // Stateful and cross-rule facts are outside the current buffer.
+            Condition::IsSet { .. } | Condition::StateCount { .. } | Condition::RuleRef(_) => {
+                Some(false)
+            }
         }
     }
 
@@ -1442,77 +1455,75 @@ impl RuleSet {
         node: &Node,
         vars: &[(String, i64)],
         cur: Option<&str>,
-        spans: &dyn Fn(&str) -> Vec<(usize, usize)>,
+        spans: &dyn Fn(&str) -> Option<Vec<(usize, usize)>>,
         bytes: &[u8],
-    ) -> bool {
-        // (hit, total) over the binding, short-circuiting where possible.
-        let check = |hit: usize, total: usize| match quant {
-            ForQuant::Any => hit >= 1,
-            ForQuant::All => hit == total,
-            ForQuant::AtLeast(n) => hit >= *n,
+        facts: &BufferFacts<'_>,
+    ) -> Option<bool> {
+        let required = |total: usize| match quant {
+            ForQuant::Any => 1,
+            ForQuant::All => total,
+            ForQuant::AtLeast(n) => *n,
         };
         match binding {
             ForBinding::IntRange { var, lo, hi } => {
-                let (lo, hi) = match (
-                    eval_int(lo, bytes, spans, vars),
-                    eval_int(hi, bytes, spans, vars),
-                ) {
-                    (Some(l), Some(h)) => (l, h),
-                    _ => return check(0, 0), // unevaluable bound ⇒ empty range
-                };
+                let lo = eval_int(lo, bytes, spans, vars)?;
+                let hi = eval_int(hi, bytes, spans, vars)?;
                 if lo > hi {
-                    return check(0, 0);
+                    return Some(required(0) == 0);
                 }
-                let total = (hi - lo + 1) as usize;
                 let cap = self.limits.max_for_iterations;
-                // Clamp a runaway range (runtime-computed bounds can be attacker-
-                // influenced) to bound CPU. Count iterations rather than recomputing
-                // `hi` (avoids any i64 overflow); the cut is counted so it's visible.
                 let mut hit = 0usize;
-                let mut clamped = false;
+                let mut unknown = 0usize;
                 for (iters, i) in (lo..=hi).enumerate() {
                     if cap.is_some_and(|c| iters >= c) {
-                        clamped = true;
                         FOR_CLAMPS.with(|c| c.set(c.get() + 1));
-                        break;
+                        if matches!(quant, ForQuant::All) {
+                            // A definite miss would already have returned.
+                            return None;
+                        }
+                        let need = required(0);
+                        if hit >= need {
+                            return Some(true);
+                        }
+                        // Include the current unvisited iteration. A full signed
+                        // range has more values than fit in a 64-bit integer.
+                        let remaining = i128::from(hi) - i128::from(i) + 1;
+                        let possible = hit as i128 + unknown as i128 + remaining;
+                        return (possible < need as i128).then_some(false);
                     }
                     let mut v = vars.to_vec();
                     v.push((var.clone(), i));
-                    if self.eval_cond_buf(body, rule, node, &v, cur) {
-                        hit += 1;
-                        if matches!(quant, ForQuant::Any) {
-                            return true;
+                    match self.eval_cond_buf(body, rule, node, &v, cur, facts) {
+                        Some(true) => {
+                            hit += 1;
+                            if matches!(quant, ForQuant::Any) {
+                                return Some(true);
+                            }
                         }
-                    } else if matches!(quant, ForQuant::All) {
-                        return false;
+                        Some(false) if matches!(quant, ForQuant::All) => return Some(false),
+                        Some(false) => {}
+                        None => unknown += 1,
                     }
                 }
-                // A CLAMPED range only verified a prefix. `Any`/`AtLeast` over that
-                // prefix is sound (a hit found is a real hit; a miss is a recall
-                // trade-off under abuse). But `All` must NOT be reported satisfied —
-                // returning `hit == total` there would be a FALSE POSITIVE (claiming
-                // every iteration matched when most were never evaluated).
-                match quant {
-                    ForQuant::Any => hit >= 1,
-                    ForQuant::AtLeast(n) => hit >= *n,
-                    ForQuant::All => !clamped && hit == total,
+                if matches!(quant, ForQuant::All) {
+                    return (unknown == 0).then_some(true);
+                }
+                let need = required(0);
+                if hit >= need {
+                    Some(true)
+                } else if hit + unknown < need {
+                    Some(false)
+                } else {
+                    None
                 }
             }
-            ForBinding::StringSet(members) => {
-                let total = members.len();
-                let mut hit = 0usize;
-                for m in members {
-                    if self.eval_cond_buf(body, rule, node, vars, Some(m)) {
-                        hit += 1;
-                        if matches!(quant, ForQuant::Any) {
-                            return true;
-                        }
-                    } else if matches!(quant, ForQuant::All) {
-                        return false;
-                    }
-                }
-                check(hit, total)
-            }
+            ForBinding::StringSet(members) => buffer_threshold(
+                members.len(),
+                required(members.len()),
+                members
+                    .iter()
+                    .map(|member| self.eval_cond_buf(body, rule, node, vars, Some(member), facts)),
+            ),
         }
     }
 
@@ -2067,16 +2078,73 @@ fn node_over_limit(n: &Node, max: Option<usize>) -> bool {
     }
 }
 
-/// A per-buffer span resolver for `rule`: predicate name → sorted `(offset, len)`
-/// match spans within `node`'s bytes. Used to resolve `@`/`!`/`#` in extractions.
-fn buffer_spans<'a>(rule: &'a Rule, node: &'a Node) -> impl Fn(&str) -> Vec<(usize, usize)> + 'a {
-    move |name: &str| match rule.predicates.iter().find(|p| p.name == name) {
-        Some(p) => {
-            let mut s = p.matcher.match_spans(&node.value);
-            s.sort_by_key(|(o, _)| *o);
-            s
+/// Threshold over buffer-local conditions. Undefined inputs can leave the
+/// threshold unresolved, even when the condition is negated by its caller.
+fn buffer_threshold(
+    total: usize,
+    need: usize,
+    values: impl Iterator<Item = Option<bool>>,
+) -> Option<bool> {
+    if need == 0 {
+        return Some(true);
+    }
+    let mut hits = 0;
+    let mut unknown = 0;
+    for (index, value) in values.enumerate() {
+        match value {
+            Some(true) => hits += 1,
+            Some(false) => {}
+            None => unknown += 1,
         }
-        None => Vec::new(),
+        if hits >= need {
+            return Some(true);
+        }
+        if hits + unknown + (total - index - 1) < need {
+            return Some(false);
+        }
+    }
+    (hits + unknown < need).then_some(false)
+}
+
+/// Record-local facts shared by numeric and loop conditions for one candidate.
+struct BufferFacts<'a> {
+    doc: &'a Document,
+    scope: Option<NodeScope<'a>>,
+    results: &'a [(&'a str, bool)],
+    derived: &'a [Node],
+    selections: RefCell<HashMap<String, bool>>,
+}
+
+impl BufferFacts<'_> {
+    fn selection_in_scope(&self, p: &Predicate) -> bool {
+        if let Some(selected) = self.selections.borrow().get(&p.name).copied() {
+            return selected;
+        }
+        let selected = self.doc.nodes.iter().any(|node| {
+            p.selector.matches(node) && self.scope.is_none_or(|scope| scope.contains(&node.path))
+        }) || self.derived.iter().any(|node| p.selector.matches(node));
+        self.selections
+            .borrow_mut()
+            .insert(p.name.clone(), selected);
+        selected
+    }
+}
+
+/// Resolve sorted spans within one buffer. A missing selection has zero matches.
+/// A selection on another buffer has no value for this buffer.
+fn buffer_spans<'a>(
+    rule: &'a Rule,
+    node: &'a Node,
+    facts: &'a BufferFacts<'_>,
+) -> impl Fn(&str) -> Option<Vec<(usize, usize)>> + 'a {
+    move |name: &str| {
+        let p = rule.predicates.iter().find(|p| p.name == name)?;
+        if !p.selector.matches(node) {
+            return (!facts.selection_in_scope(p)).then(Vec::new);
+        }
+        let mut spans = p.matcher.match_spans(&node.value);
+        spans.sort_by_key(|(offset, _)| *offset);
+        Some(spans)
     }
 }
 
@@ -2086,7 +2154,7 @@ fn buffer_spans<'a>(rule: &'a Rule, node: &'a Node) -> impl Fn(&str) -> Vec<(usi
 fn extract_vars(
     rule: &Rule,
     bytes: &[u8],
-    spans: &dyn Fn(&str) -> Vec<(usize, usize)>,
+    spans: &dyn Fn(&str) -> Option<Vec<(usize, usize)>>,
 ) -> Vec<(String, i64)> {
     rule.extract
         .iter()
@@ -2101,23 +2169,23 @@ fn extract_vars(
 fn eval_int(
     e: &IntExpr,
     bytes: &[u8],
-    spans: &dyn Fn(&str) -> Vec<(usize, usize)>,
+    spans: &dyn Fn(&str) -> Option<Vec<(usize, usize)>>,
     vars: &[(String, i64)],
 ) -> Option<i64> {
     match e {
         IntExpr::Const(v) => Some(*v),
         IntExpr::Var(name) => vars.iter().find(|(n, _)| n == name).map(|(_, v)| *v),
         IntExpr::Filesize => i64::try_from(bytes.len()).ok(),
-        IntExpr::Count(p) => i64::try_from(spans(p).len()).ok(),
+        IntExpr::Count(p) => i64::try_from(spans(p)?.len()).ok(),
         IntExpr::Offset { pred, index } => {
             let i = eval_int(index, bytes, spans, vars)?;
             let idx = usize::try_from(i).ok()?.checked_sub(1)?; // @a[1] = first match
-            spans(pred).get(idx).map(|(o, _)| *o as i64)
+            spans(pred)?.get(idx).map(|(o, _)| *o as i64)
         }
         IntExpr::Length { pred, index } => {
             let i = eval_int(index, bytes, spans, vars)?;
             let idx = usize::try_from(i).ok()?.checked_sub(1)?;
-            spans(pred).get(idx).map(|(_, l)| *l as i64)
+            spans(pred)?.get(idx).map(|(_, l)| *l as i64)
         }
         IntExpr::Uint {
             width,
