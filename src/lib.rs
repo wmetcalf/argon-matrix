@@ -26,6 +26,12 @@ pub mod explain;
 pub mod ffi;
 mod hashindex;
 pub mod matcher;
+#[cfg(feature = "capi")]
+mod byte_regex;
+#[cfg(feature = "capi")]
+mod match_ffi;
+#[cfg(all(feature = "capi", feature = "re2", not(target_family = "wasm")))]
+mod re2_backend;
 pub mod minhash;
 pub mod model;
 mod mpm;

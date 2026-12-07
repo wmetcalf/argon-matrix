@@ -105,6 +105,13 @@ for det in ruleset.scan(&doc) {
 }
 ```
 
+For callers that already own byte buffers, [`include/argon_match.h`](include/argon_match.h)
+provides reusable literal and byte-regex matchers. Build with
+`cargo build --locked --release --features capi` for the C ABI. Add `re2`
+and install the native RE2 development package and `pkg-config` to use RE2.
+The compiled handles may be shared across scans. Keep the handle alive until
+all calls using it finish.
+
 ## Benchmarks
 
 Criterion benchmarks (ruleset compile cost + scan throughput) live in

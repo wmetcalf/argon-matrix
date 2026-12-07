@@ -18,7 +18,7 @@ aho-corasick = "1"
 memchr = "2"
 regex = "1"
 regex-syntax = "0.8"
-fancy-regex = "0.18"
+fancy-regex = "0.20.2"
 thiserror = "2"
 rosetta-squint-hash = "1"
 # TLSH fuzzy hashing (whole-artifact locality-sensitive similarity) — the `tlsh`
@@ -72,8 +72,14 @@ rusqlite = { version = "0.32", optional = true, features = ["bundled", "function
 [target.'cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))'.dependencies]
 pcre2 = "0.2"
 
+[build-dependencies]
+cc = { version = "1", optional = true }
+pkg-config = { version = "0.3", optional = true }
+
 [features]
 default = []
+# Standalone byte-regex RE2 backend. Requires system RE2 on native targets.
+re2 = ["dep:cc", "dep:pkg-config"]
 # Expose the C ABI (`extern "C"`) surface in the `ffi` module. Off by default so
 # the pure-Rust build and tests are unaffected. Pulls `image` for the RGBA->phash
 # helper (`argon_matrix_phash_rgba`) — used by wasm hosts to hash canvas pixels.

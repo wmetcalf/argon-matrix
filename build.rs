@@ -12,4 +12,19 @@ fn main() {
     if is_wasm && os != "wasi" {
         println!("cargo::rustc-cfg=no_pcre2");
     }
+    #[cfg(feature = "re2")]
+    if !is_wasm {
+        let re2 = pkg_config::Config::new()
+            .cargo_metadata(false)
+            .probe("re2")
+            .expect("the `re2` feature requires a system RE2 library and pkg-config");
+        println!("cargo::rerun-if-changed=src/re2_backend.cc");
+        cc::Build::new()
+            .cpp(true)
+            .std("c++17")
+            .includes(re2.include_paths)
+            .file("src/re2_backend.cc")
+            .compile("argon_matrix_re2");
+        pkg_config::probe_library("re2").expect("emit RE2 linker flags");
+    }
 }

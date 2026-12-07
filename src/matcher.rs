@@ -147,7 +147,7 @@ impl RegexEngine {
         match self {
             RegexEngine::Linear(re) => v.as_bytes().is_some_and(|b| re.is_match(b)),
             RegexEngine::Fancy(re) => {
-                fancy_text(v).is_some_and(|s| regex_result(re.is_match(&s)).unwrap_or(false))
+                fancy_text(v).is_some_and(|s| regex_result(re.is_match(s.as_ref())).unwrap_or(false))
             }
             #[cfg(not(no_pcre2))]
             RegexEngine::Pcre(re) => v
@@ -161,7 +161,7 @@ impl RegexEngine {
         match self {
             RegexEngine::Linear(re) => v.as_bytes().map_or(0, |b| re.find_iter(b).count()),
             RegexEngine::Fancy(re) => {
-                fancy_text(v).map_or(0, |s| re.find_iter(&s).map_while(regex_result).count())
+                fancy_text(v).map_or(0, |s| re.find_iter(s.as_ref()).map_while(regex_result).count())
             }
             #[cfg(not(no_pcre2))]
             RegexEngine::Pcre(re) => v
@@ -232,7 +232,7 @@ impl RegexEngine {
             }
             RegexEngine::Fancy(re) => {
                 if let Some(s) = fancy_text(v) {
-                    for caps in re.captures_iter(&s).map_while(regex_result) {
+                    for caps in re.captures_iter(s.as_ref()).map_while(regex_result) {
                         for n in names {
                             if let Some(m) = caps.name(n) {
                                 out.push((n.clone(), m.as_str().as_bytes().to_vec()));
@@ -267,7 +267,7 @@ fn fancy_spans(re: &fancy_regex::Regex, v: &Value) -> Vec<(usize, usize)> {
     let (Some(text), Some(bytes)) = (fancy_text(v), v.as_bytes()) else {
         return Vec::new();
     };
-    let matches = re.find_iter(&text).map_while(regex_result);
+    let matches = re.find_iter(text.as_ref()).map_while(regex_result);
     if matches!(text, Cow::Borrowed(_)) {
         return matches.map(|m| (m.start(), m.end() - m.start())).collect();
     }
@@ -334,7 +334,7 @@ fn byte_mode_pattern(pattern: &str) -> String {
     }
 }
 
-fn build_linear(pattern: &str) -> Result<RegexEngine, String> {
+pub(crate) fn build_linear(pattern: &str) -> Result<RegexEngine, String> {
     regex::bytes::Regex::new(pattern)
         .map(RegexEngine::Linear)
         .map_err(|e| format!("regex {pattern:?} not valid for the linear engine: {e}"))
@@ -361,7 +361,7 @@ fn build_fancy(pattern: &str) -> Result<RegexEngine, String> {
 }
 
 #[cfg(not(no_pcre2))]
-fn build_pcre(pattern: &str, pcre2: Pcre2Config) -> Result<RegexEngine, String> {
+pub(crate) fn build_pcre(pattern: &str, pcre2: Pcre2Config) -> Result<RegexEngine, String> {
     // `pcre2::bytes` is byte-oriented by default (`\xNN` is a byte, `.` a byte),
     // so the regex-crate `(?-u)` byte-mode prefix is unnecessary and not valid
     // PCRE2 syntax — strip it.
@@ -414,7 +414,7 @@ fn build_pcre(pattern: &str, pcre2: Pcre2Config) -> Result<RegexEngine, String> 
 /// FAIL CLOSED at rule-compile time on bare wasm rather than silently degrading to a
 /// non-byte-exact engine.
 #[cfg(no_pcre2)]
-fn build_pcre(pattern: &str, _pcre2: Pcre2Config) -> Result<RegexEngine, String> {
+pub(crate) fn build_pcre(pattern: &str, _pcre2: Pcre2Config) -> Result<RegexEngine, String> {
     Err(format!(
         "regex {pattern:?} requires PCRE2, which is unavailable on bare wasm \
          (wasm32-unknown-unknown); use a WASI build for the PCRE2 tier"
