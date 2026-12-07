@@ -209,25 +209,40 @@ impl PyEnrichmentRequest {
             .collect()
     }
 
-    /// Apply this request's `outputs` projections to the tool's raw `output`,
-    /// returning a `{buffer_name: bytes}` dict to merge into the next `scan_enriched_*`
-    /// `extra` — so a multi-output enrichment's projected buffers (e.g. a base64
-    /// screenshot decoded to raw bytes) are created in the Python flow too, not just
-    /// in the Rust driver. `base64` outputs are decoded; a string sub-value is its
-    /// UTF-8 bytes; any other JSON sub-value is delivered as compact JSON-text bytes.
-    fn project<'py>(&self, py: Python<'py>, output: &[u8]) -> PyResult<Bound<'py, PyDict>> {
+    /// Apply the request's `outputs` projections to the tool's JSON output.
+    /// Merge the resulting dict into `extra` for the next `scan_enriched_*` call.
+    /// Base64-decoded projections are bytes. JSON projections use native Python
+    /// values so the next scan can match their structured fields. Pass
+    /// `native=False` for UTF-8 bytes for strings and JSON bytes for other values.
+    #[pyo3(signature = (output, *, native=true))]
+    fn project<'py>(
+        &self,
+        py: Python<'py>,
+        output: &[u8],
+        native: bool,
+    ) -> PyResult<Bound<'py, PyDict>> {
         let value: serde_json::Value = serde_json::from_slice(output)
             .map_err(|e| PyValueError::new_err(format!("project: invalid JSON output: {e}")))?;
         let pairs = crate::enrich::project_outputs(&self.outputs, &value, &self.tool)
             .map_err(|e| PyValueError::new_err(format!("project: {e:?}")))?;
+        let loads = native
+            .then(|| py.import("json")?.getattr("loads"))
+            .transpose()?;
         let d = PyDict::new(py);
         for (name, projected) in pairs {
-            let bytes = match projected {
-                crate::enrich::Projected::Bytes(b) => b,
-                crate::enrich::Projected::Json(serde_json::Value::String(s)) => s.into_bytes(),
-                crate::enrich::Projected::Json(v) => serde_json::to_vec(&v).unwrap_or_default(),
-            };
-            d.set_item(name, PyBytes::new(py, &bytes))?;
+            match projected {
+                crate::enrich::Projected::Bytes(b) => d.set_item(name, PyBytes::new(py, &b))?,
+                crate::enrich::Projected::Json(v) => match &loads {
+                    Some(loads) => d.set_item(name, loads.call1((v.to_string(),))?)?,
+                    None => {
+                        let text = match v {
+                            serde_json::Value::String(text) => text,
+                            value => value.to_string(),
+                        };
+                        d.set_item(name, PyBytes::new(py, text.as_bytes()))?;
+                    }
+                },
+            }
         }
         Ok(d)
     }
@@ -305,8 +320,8 @@ fn to_py_outcome(o: ScanOutcome) -> PyResult<PyScanOutcome> {
     })
 }
 
-/// Inject `extra` (a `dict` of buffer-name -> bytes-like) into `doc` as bytes
-/// buffers — used to feed fulfilled enrichment outputs back in for a re-scan.
+/// Inject `extra` (buffer names mapped to bytes-like or structured values) into
+/// `doc` for a re-scan after enrichment.
 fn inject_extra(doc: &mut Document, extra: Option<&Bound<'_, PyDict>>) -> PyResult<()> {
     let Some(d) = extra else { return Ok(()) };
     for (k, v) in d.iter() {

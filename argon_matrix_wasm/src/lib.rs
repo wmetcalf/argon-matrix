@@ -101,5 +101,13 @@ pub fn phash_rgba(
 /// Engine version (the argon-matrix crate version this module was built from).
 #[wasm_bindgen]
 pub fn version() -> String {
-    env!("CARGO_PKG_VERSION").to_string()
+    argon_matrix::VERSION.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn reports_the_engine_crate_version() {
+        assert_eq!(super::version(), argon_matrix::VERSION);
+    }
 }

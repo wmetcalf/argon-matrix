@@ -21,8 +21,12 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::dsl::deserialize_ruleset;
 use crate::model::Document;
 use crate::scanner::RuleSet;
+
+/// Default path for raw file scans and inline byte fixtures.
+pub const DEFAULT_BYTE_PATH: &str = "file.data";
 
 /// One fixture: a sample input and whether the owning rule should fire on it. Provide
 /// exactly one input form — `doc` (a JSON document), `hex` (a byte buffer as hex), or
@@ -39,6 +43,8 @@ struct Fixture {
     hex: Option<String>,
     #[serde(default)]
     bytes: Option<String>,
+    #[serde(default)]
+    path: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -77,12 +83,13 @@ impl TestReport {
 }
 
 /// Compile `ruleset_json` and run every rule's inline `tests` fixtures against it.
-/// `Err` only if the ruleset itself fails to parse/compile; a bad *fixture* is a
-/// failed case, not an error (so one broken test doesn't mask the rest).
+/// Accepts the same bare array and `{"rules": [...]}` forms as the rule compiler.
+/// Inline `hex` and `bytes` fixtures use the CLI file path `file.data` by default.
+/// Set a fixture's `path` to `"test"` to retain the previous path.
+/// Cases with malformed hex or the wrong number of input forms are failures.
 pub fn run(ruleset_json: &str) -> Result<TestReport, String> {
     let rs = RuleSet::from_json(ruleset_json).map_err(|e| e.to_string())?;
-    let specs: Vec<RuleTests> =
-        serde_json::from_str(ruleset_json).map_err(|e| format!("bad ruleset json: {e}"))?;
+    let specs: Vec<RuleTests> = deserialize_ruleset(ruleset_json).map_err(|e| e.to_string())?;
 
     let mut cases = Vec::new();
     for spec in &specs {
@@ -116,10 +123,11 @@ pub fn run(ruleset_json: &str) -> Result<TestReport, String> {
 }
 
 fn build_doc(fx: &Fixture) -> Result<Document, String> {
+    let path = fx.path.as_deref().unwrap_or(DEFAULT_BYTE_PATH);
     match (&fx.doc, &fx.hex, &fx.bytes) {
         (Some(v), None, None) => Ok(Document::from_json(v)),
-        (None, Some(h), None) => Ok(Document::from_bytes("test", decode_hex(h)?)),
-        (None, None, Some(s)) => Ok(Document::from_bytes("test", s.clone().into_bytes())),
+        (None, Some(h), None) => Ok(Document::from_bytes(path, decode_hex(h)?)),
+        (None, None, Some(s)) => Ok(Document::from_bytes(path, s.clone().into_bytes())),
         (None, None, None) => Err("fixture needs one of `doc` / `hex` / `bytes`".into()),
         _ => Err("fixture must have EXACTLY one of `doc` / `hex` / `bytes`".into()),
     }
@@ -165,6 +173,31 @@ mod tests {
         let report = run(RULES).unwrap();
         assert_eq!(report.total, 4);
         assert!(report.ok(), "expected all green, got {:?}", report.cases);
+    }
+
+    #[test]
+    fn fixtures_run_in_a_ruleset_wrapper() {
+        let wrapped = format!(r#"{{"$schema":"rule.schema.json","rules":{RULES}}}"#);
+        assert_eq!(run(&wrapped).unwrap(), run(RULES).unwrap());
+    }
+
+    #[test]
+    fn inline_bytes_default_to_the_cli_file_path() {
+        let rules = r#"[{"id":"file","name":"file","category":"c","severity":1,
+          "strings":{"m":{"path":"file.data","content":"sample"}},"condition":"m",
+          "tests":[{"match":true,"bytes":"sample"},{"match":true,"hex":"73616d706c65"}]}]"#;
+        let report = run(rules).unwrap();
+        assert_eq!(report.passed, 2, "{:?}", report.cases);
+    }
+
+    #[test]
+    fn inline_bytes_allow_an_explicit_legacy_path() {
+        let rules = r#"[{"id":"file","name":"file","category":"c","severity":1,
+          "strings":{"m":{"path":"test","content":"sample"}},"condition":"m",
+          "tests":[{"match":true,"bytes":"sample","path":"test"},
+                   {"match":false,"bytes":"sample"}]}]"#;
+        let report = run(rules).unwrap();
+        assert_eq!(report.passed, 2, "{:?}", report.cases);
     }
 
     #[test]

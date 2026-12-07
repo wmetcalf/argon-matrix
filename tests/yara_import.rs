@@ -256,7 +256,7 @@ fn count_compared_to_expression() {
 }
 
 #[test]
-fn cross_rule_reference_imports() {
+fn private_rule_matches_without_emitting_detection() {
     let e = engine(
         r#"
         private rule IsZip { strings: $z = "PK" condition: $z }
@@ -268,7 +268,8 @@ fn cross_rule_reference_imports() {
         v.sort();
         v
     };
-    assert_eq!(fired(b"PK\x03\x04 vbaProject"), vec!["IsZip", "ZipMacro"]);
+    assert!(fired(b"PK\x03\x04").is_empty());
+    assert_eq!(fired(b"PK\x03\x04 vbaProject"), vec!["ZipMacro"]);
     assert_eq!(fired(b"vbaProject but no zip"), Vec::<String>::new()); // IsZip didn't fire
 }
 
@@ -809,4 +810,213 @@ fn base64_custom_alphabet_imported() {
     assert_eq!(e.scan(&d(&hay)).len(), 1, "custom-alphabet base64 matched");
     // standard base64 of SECRET must NOT be what this rule looks for.
     assert!(e.scan(&d(b"junk aGVsbG8 more")).is_empty());
+}
+
+#[test]
+fn global_rules_are_explicitly_rejected() {
+    for prefix in [
+        "global",
+        "global private",
+        "private global",
+        "private/* about */global",
+    ] {
+        let source = format!(
+            "rule first {{ condition: filesize > 1 }} {prefix} rule scoped {{ condition: filesize > 2 }}"
+        );
+        let result = import_yara(&source);
+        assert!(
+            matches!(result, Err(ref err) if err.contains("global") && err.contains("scoped")),
+            "{prefix}: {result:?}"
+        );
+    }
+}
+
+#[test]
+fn section_headers_inside_literals_are_ignored() {
+    let e = engine(
+        r#"
+        rule text {
+            meta : description = "has condition: and strings:"
+            strings : $label = "label: condition: strings: meta:"
+            condition : $label
+        }
+        rule expression {
+            strings: $label = /condition:|strings:|meta:/
+            condition: $label
+        }
+    "#,
+    );
+    let hits = e.scan(&d(b"label: condition: strings: meta:"));
+    assert_eq!(hits.len(), 2);
+    let text = hits.iter().find(|hit| hit.rule_id == "text").unwrap();
+    assert!(text.meta.iter().any(|(key, value)| {
+        key == "description"
+            && value == &argon_matrix::rule::MetaValue::Str("has condition: and strings:".into())
+    }));
+}
+
+#[test]
+fn quote_inside_regex_does_not_change_comment_handling() {
+    let e = engine(
+        r#"
+        rule label {
+            strings: $quoted = /"hello/
+            /* docs start with a brace } */
+            condition: $quoted
+        }
+    "#,
+    );
+    assert_eq!(e.scan(&d(b"say \"hello")).len(), 1);
+}
+
+#[test]
+fn filesize_comparisons_at_zero_include_empty_input() {
+    let e = engine(
+        r#"
+        rule ge { condition: filesize >= 0 }
+        rule lt { condition: filesize < 0 }
+        rule le { condition: filesize <= 0 }
+        rule gt { condition: filesize > 0 }
+        rule eq { condition: filesize == 0 }
+    "#,
+    );
+    let hits = |bytes: &[u8]| {
+        let mut ids: Vec<_> = e
+            .scan(&d(bytes))
+            .into_iter()
+            .map(|hit| hit.rule_id)
+            .collect();
+        ids.sort();
+        ids
+    };
+    assert_eq!(hits(b""), ["eq", "ge", "le"]);
+    assert_eq!(hits(b"x"), ["ge", "gt"]);
+}
+
+#[test]
+fn numeric_expressions_resolve_digit_leading_string_ids() {
+    let e = engine(
+        r#"
+        rule counted {
+            strings: $source = "S" $10 = "T"
+            condition: #source == (#10 + @10[1] - !10[1])
+        }
+    "#,
+    );
+    assert_eq!(e.scan(&d(b"T S T")).len(), 1);
+    assert!(e.scan(&d(b"S T")).is_empty());
+}
+
+#[test]
+fn numeric_expression_rejects_undefined_string_id() {
+    let error = import_yara(
+        r#"
+        rule counted {
+            strings: $source = "S"
+            condition: #source > (#absent + 1)
+        }
+    "#,
+    )
+    .unwrap_err();
+    assert!(
+        error.contains("`#absent` references an undefined string"),
+        "{error}"
+    );
+}
+
+#[test]
+fn digit_leading_and_underscore_string_ids_resolve_independently() {
+    let hits = |condition: &str, input: &[u8]| {
+        let src = format!(
+            r#"rule labels {{ strings: $10 = "Alpha" $_10 = "Beta" condition: {condition} }}"#
+        );
+        !engine(&src).scan(&d(input)).is_empty()
+    };
+    for (condition, hit, miss) in [
+        ("$10", b"Alpha".as_slice(), b"Beta".as_slice()),
+        ("$_10", b"Beta".as_slice(), b"Alpha".as_slice()),
+        ("any of ($1*)", b"Alpha".as_slice(), b"Beta".as_slice()),
+        ("any of ($_1*)", b"Beta".as_slice(), b"Alpha".as_slice()),
+        (
+            "for any of ($1*) : ($)",
+            b"Alpha".as_slice(),
+            b"Beta".as_slice(),
+        ),
+        ("#10 > #_10", b"Alpha".as_slice(), b"Beta".as_slice()),
+        (
+            "$10 and @10[#10] == 0",
+            b"Alpha".as_slice(),
+            b"Beta".as_slice(),
+        ),
+        ("$10 and $10 at 0", b"Alpha".as_slice(), b"Beta".as_slice()),
+    ] {
+        assert!(hits(condition, hit), "{condition}");
+        assert!(!hits(condition, miss), "{condition}");
+    }
+}
+
+#[test]
+fn a_local_string_can_share_the_name_of_a_referenced_rule() {
+    let e = engine(
+        r#"
+        private rule Helper { strings: $x = "Alpha" condition: $x }
+        rule Public { strings: $Helper = "Beta" condition: Helper and $Helper }
+    "#,
+    );
+    assert!(e.scan(&d(b"Alpha")).is_empty());
+    assert!(e.scan(&d(b"Beta")).is_empty());
+    assert_eq!(e.scan(&d(b"Alpha Beta")).len(), 1);
+}
+
+#[test]
+fn string_ids_can_use_dsl_keywords_in_any_case() {
+    for id in ["AND", "Or", "NoT", "oF", "At", "IN"] {
+        let src = format!(r#"rule label {{ strings: ${id} = "Alpha" condition: ${id} }}"#);
+        let e = engine(&src);
+        assert_eq!(e.scan(&d(b"Alpha")).len(), 1, "{id}");
+        assert!(e.scan(&d(b"Beta")).is_empty(), "{id}");
+    }
+}
+
+#[test]
+fn synthesized_predicate_cannot_shadow_a_private_rule() {
+    let e = engine(
+        r#"
+        private rule __fs0 { strings: $x = "Alpha" condition: $x }
+        rule Public { strings: $__fs0_ = "Beta" condition: __fs0 and filesize > 0 and $__fs0_ }
+    "#,
+    );
+    assert!(e.scan(&d(b"Beta")).is_empty());
+    assert!(e.scan(&d(b"Alpha")).is_empty());
+    assert_eq!(e.scan(&d(b"Alpha Beta")).len(), 1);
+}
+
+#[test]
+fn pe_gate_and_same_object_group_cannot_shadow_private_rules() {
+    let e = engine(
+        r#"
+        private rule __pe_mz { strings: $x = "Alpha" condition: $x }
+        private rule __same0 { strings: $x = "Beta" condition: $x }
+        private rule __pe0 { strings: $x = "Gamma" condition: $x }
+        rule Public {
+            condition: pe.imports("example.dll", "Demo") and __same0 and __pe0 and __pe_mz
+        }
+    "#,
+    );
+    let hits = |bytes: &[u8]| {
+        let mut doc = d(bytes);
+        doc.push_json_buffer(
+            "pe",
+            &serde_json::json!({"imports":[{"dll":"example.dll","functions":["Demo"]}]}),
+        );
+        e.scan(&doc).len()
+    };
+    assert_eq!(hits(b"MZ Alpha Beta Gamma"), 1);
+    for partial in [
+        b"MZ Beta Gamma".as_slice(),
+        b"MZ Alpha Gamma",
+        b"MZ Alpha Beta",
+    ] {
+        assert_eq!(hits(partial), 0);
+    }
 }

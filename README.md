@@ -185,6 +185,10 @@ benchmarks.
 > and OpenSearch (`tests/os_live_soundness.rs`, `ARGON_MATRIX_OS_TEST=<base> cargo test --features os-live`).
 > Each skips silently when its env var is unset.
 
+For SQLite corpus scans that surface query, row and JSON decoding errors, use
+`SqliteBackend::scan_checked` with the desired `Methodology`. The existing
+`StoreScanner` interface is best-effort.
+
 For a complete stateless OpenSearch scan, use `OpenSearchBackend::scan_bounded`
 (`os-live`). It reads a point-in-time snapshot over a half-open timestamp range
 and returns an error if a page, shard, source document, or matcher is incomplete.
@@ -210,6 +214,9 @@ executes anything. See `src/enrich.rs` and `tests/enrich.rs`.
 The PyO3 surface drives it too: `RuleSet.scan_enriched_json` / `scan_enriched_obj`
 return a `ScanOutcome` (`detections` JSON + pending `EnrichmentRequest`s) and accept
 an `extra` dict of fulfilled buffers for rescanning.
+Merge `EnrichmentRequest.project(output)` into `extra` to scan projected JSON
+fields as native Python values. Hosts that need the previous byte representation
+can pass `native=False` when exporting projections.
 
 For structured input that exceeds the flatten depth cap, Python raises
 `argon_matrix.IncompleteScanError`, a `ValueError` subclass. Read

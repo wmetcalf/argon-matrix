@@ -198,3 +198,17 @@ fn string_form_still_works() {
     }));
     assert_eq!(rs(j).scan(&doc).len(), 1);
 }
+
+#[test]
+fn empty_list_prefix_and_root_keep_distinct_scope_identity() {
+    let rules = rs(r#"[{"id":"anchor","name":"n","category":"c","severity":50,
+        "strings":{"anchor":{"buffer":"*","content":"Anchor"},
+                   "kind":{"buffer":"kind","content":"Ready"}},
+        "same":[{"as":"pair","container":"report.entries","of":["kind"]}],
+        "condition":"anchor and pair",
+        "scope":{"from":"anchor","back":"list","on_missing":"clamp"}}]"#);
+    let mut doc = Document::from_json(&json!(["Anchor"]));
+    doc.push_bytes_buffer("label", b"Anchor".to_vec());
+    doc.push_json_buffer("report", &json!({"entries":[{"kind":"Ready"}]}));
+    assert_eq!(rules.scan(&doc).len(), 1);
+}

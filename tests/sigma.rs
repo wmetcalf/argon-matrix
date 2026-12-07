@@ -80,7 +80,7 @@ detection:
   netscan:
     CommandLine|re: 'net\s+(view|user)'
   susp_path:
-    Image: 'C:\Users\*\AppData\*'
+    Image: 'C:\Users\\*\AppData\\*'
   condition: 1 of them
 "#;
     let e = engine(yaml);
@@ -127,4 +127,97 @@ detection:
   condition: sel
 "#;
     assert!(sigma::import(bad_mod).unwrap_err().contains("base64"));
+}
+
+#[test]
+fn cased_preserves_exact_and_shaped_string_matching() {
+    for (field, pattern, hit, miss) in [
+        ("Field|cased", "Alpha", "Alpha", "alpha"),
+        (
+            "Field|cased|contains",
+            "Alpha",
+            "prefix Alpha suffix",
+            "prefix alpha suffix",
+        ),
+        (
+            "Field|contains|cased",
+            "Alpha",
+            "prefix Alpha suffix",
+            "prefix alpha suffix",
+        ),
+        (
+            "Field|startswith|cased",
+            "Al?ha",
+            "Alpha suffixed",
+            "prefix Alpha",
+        ),
+        (
+            "Field|endswith|cased",
+            "Al*ha",
+            "prefix Alpha",
+            "prefix alpha",
+        ),
+    ] {
+        let yaml =
+            format!("title: t\ndetection:\n  sel: {{ {field}: '{pattern}' }}\n  condition: sel");
+        let e = engine(&yaml);
+        assert_eq!(
+            e.scan(&ev(serde_json::json!({"Field":hit}))).len(),
+            1,
+            "{field}"
+        );
+        assert!(
+            e.scan(&ev(serde_json::json!({"Field":miss}))).is_empty(),
+            "{field}"
+        );
+    }
+}
+
+#[test]
+fn sigma_backslash_escapes_literals_and_wildcards() {
+    for (field, pattern, hit, miss) in [
+        (
+            "Field",
+            r#"C:\docs\name\?.txt"#,
+            r#"C:\docs\name?.txt"#,
+            r#"C:\docs\name1.txt"#,
+        ),
+        (
+            "Field",
+            r#"C:\docs\\*.txt"#,
+            r#"C:\docs\a.txt"#,
+            r#"C:\docsa.txt"#,
+        ),
+        (
+            "Field",
+            r#"C:\docs\\\*.txt"#,
+            r#"C:\docs\*.txt"#,
+            r#"C:\docs\a.txt"#,
+        ),
+        (
+            "Field|contains|cased",
+            r#"Alpha\*"#,
+            "prefix Alpha* suffix",
+            "prefix AlphaX suffix",
+        ),
+        (
+            "Field|contains",
+            r#"C:\\docs"#,
+            r#"prefix c:\Docs suffix"#,
+            "prefix C:Docs suffix",
+        ),
+    ] {
+        let yaml =
+            format!("title: t\ndetection:\n  sel: {{ {field}: '{pattern}' }}\n  condition: sel");
+        let e = engine(&yaml);
+        assert_eq!(
+            e.scan(&ev(serde_json::json!({"Field":hit}))).len(),
+            1,
+            "{pattern}"
+        );
+        assert!(
+            e.scan(&ev(serde_json::json!({"Field":miss}))).is_empty(),
+            "{pattern}"
+        );
+    }
 }

@@ -144,3 +144,59 @@ fn sqlite_array_join_key_fanout() {
     b.sort();
     assert_eq!(a, b, "sqlite array fan-out pushdown changed the verdict");
 }
+
+#[test]
+fn sqlite_null_field_is_present_for_candidate_keys() {
+    let conn = Connection::open_in_memory().unwrap();
+    load(
+        &conn,
+        "events",
+        &[
+            serde_json::json!({"host":"present", "ts":1, "value":null}),
+            serde_json::json!({"host":"absent", "ts":2}),
+        ],
+    );
+    let backend = SqliteCorrelationBackend::from_connection(
+        conn,
+        &[("events", "host", "ts")],
+        FieldMapping::identity("doc_text").map_name("value", ["value"]),
+        "__corr_key",
+        "__corr_ts",
+    );
+    let engine = RuleSet::compile(
+        parse_ruleset(
+            r#"[{"id":"r","name":"r","category":"c","severity":10,
+                "strings":{"m":{"buffer":"value","exists":true}},"condition":"m",
+                "key":[{"buffer":"__corr_key"}],"ts":{"buffer":"__corr_ts"}}]"#,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let keys = backend.candidate_keys(&engine.correlation_ir()).unwrap();
+
+    let mut replay = backend.stream(Some(&keys)).unwrap();
+    let detections = engine
+        .try_scan_stream(&mut replay, &mut MemoryState::new())
+        .unwrap();
+    assert_eq!(detections.len(), 1);
+}
+
+#[test]
+fn sqlite_correlation_replay_reports_invalid_json() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch("CREATE TABLE events (doc TEXT); INSERT INTO events VALUES ('{');")
+        .unwrap();
+    let backend = SqliteCorrelationBackend::from_connection(
+        conn,
+        &[("events", "host", "ts")],
+        FieldMapping::identity("doc_text"),
+        "__corr_key",
+        "__corr_ts",
+    );
+    let engine = RuleSet::compile(parse_ruleset(XRULE).unwrap()).unwrap();
+    let error = engine
+        .scan_stream_pushdown(&backend, &mut MemoryState::new())
+        .unwrap_err();
+    assert!(error.contains("events"));
+    assert!(error.contains("invalid JSON"));
+}

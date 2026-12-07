@@ -133,3 +133,33 @@ fn whole_input_scan_reports_a_configured_size_limit() {
         std::io::ErrorKind::InvalidData
     );
 }
+
+#[test]
+fn oversized_matching_window_reports_an_error() {
+    let rules = RuleSet::compile_with(
+        parse_ruleset(
+            r#"[{"id":"word","name":"n","category":"c","severity":50,
+               "strings":{"a":{"buffer":"*","content":"cat"}},"condition":"a"}]"#,
+        )
+        .unwrap(),
+        &argon_matrix::Config {
+            limits: argon_matrix::ScanLimits {
+                max_node_bytes: Some(4),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(rules
+        .scan_reader("f", b"cat".as_slice(), 8, 2)
+        .unwrap()
+        .contains("word"));
+    assert_eq!(
+        rules
+            .scan_reader("f", b"dog cat".as_slice(), 4, 2)
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::InvalidData
+    );
+}

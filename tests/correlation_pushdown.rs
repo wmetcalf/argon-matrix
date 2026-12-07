@@ -125,6 +125,66 @@ fn sequence_timed_correlation_keeps_events_for_other_keys() {
 }
 
 #[test]
+fn sequence_fallback_preserves_ticks_pruned_from_a_previous_batch() {
+    struct ObservedReplay {
+        inner: MemoryEventStore,
+        last_filtered: std::cell::Cell<Option<bool>>,
+    }
+
+    impl CorrelationBackend for ObservedReplay {
+        fn replay_event_count(&self) -> Option<usize> {
+            self.inner.replay_event_count()
+        }
+
+        fn candidate_keys(&self, ir: &CorrelationIr) -> Option<CandidateKeys> {
+            self.inner.candidate_keys(ir)
+        }
+
+        fn stream(&self, keys: Option<&CandidateKeys>) -> Result<Box<dyn EventStream>, String> {
+            self.last_filtered.set(Some(keys.is_some()));
+            self.inner.stream(keys)
+        }
+    }
+
+    let engine = rs(&RULES
+        .replace("isset(seen)", "isset(seen,1)")
+        .replace(r#""id":"set""#, r#""id":"set","silent":true"#));
+    let clock = Selector::Name("ts".into());
+    let first = vec![
+        ev("clock", "idle", 1),
+        ev("clock", "idle", 2),
+        ev("a", "login", 3),
+    ];
+    let second = vec![Document::from_json(&json!({"host":"a","event":"exfil"}))];
+
+    let mut full_state = MemoryState::new();
+    engine.scan_stream(&mut EventBatch::new(first.clone()), &mut full_state);
+    let expected = engine.scan_stream(&mut EventBatch::new(second.clone()), &mut full_state);
+    assert_eq!(expected[0].rule_id, "hit");
+
+    let first = ObservedReplay {
+        inner: MemoryEventStore::new(first, clock.clone()),
+        last_filtered: std::cell::Cell::new(None),
+    };
+    let second = ObservedReplay {
+        inner: MemoryEventStore::new(second, clock),
+        last_filtered: std::cell::Cell::new(None),
+    };
+    let mut push_state = MemoryState::new();
+    engine
+        .scan_stream_pushdown(&first, &mut push_state)
+        .unwrap();
+    assert_eq!(first.last_filtered.get(), Some(true));
+
+    let hits = engine
+        .scan_stream_pushdown(&second, &mut push_state)
+        .unwrap();
+    assert_eq!(second.last_filtered.get(), Some(false));
+    assert_eq!(push_state.peek_seq(), full_state.peek_seq());
+    assert_eq!(hits[0].rule_id, "hit");
+}
+
+#[test]
 fn window_counts_require_the_same_clock_as_replay() {
     let rules = RULES
         .replace(
@@ -667,6 +727,10 @@ fn cross_store_join_two_backends() {
 /// back to the full stream and produce the correct detections.
 struct FlakyCandidacy(MemoryEventStore);
 impl CorrelationBackend for FlakyCandidacy {
+    fn replay_event_count(&self) -> Option<usize> {
+        self.0.replay_event_count()
+    }
+
     fn candidate_keys(&self, _ir: &CorrelationIr) -> Option<CandidateKeys> {
         None // simulate a transient candidacy-query error
     }

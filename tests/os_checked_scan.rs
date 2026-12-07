@@ -485,6 +485,7 @@ fn correlation_confirms_multiple_state_writes_from_one_document() {
         }]
     });
     let backend = build_correlation_backend(&topology.to_string()).unwrap();
+    assert!(backend.candidate_keys(&rules.correlation_ir()).is_some());
     let hits = rules
         .scan_stream_pushdown(&backend, &mut MemoryState::new())
         .unwrap();
@@ -492,10 +493,7 @@ fn correlation_confirms_multiple_state_writes_from_one_document() {
     assert_eq!(hits[0].rule_id, "read");
     let requests = server.join().unwrap();
     assert!(requests[2].1["query"].to_string().contains("ready"));
-    assert_eq!(
-        requests[3].1["query"]["bool"]["filter"][0]["terms"]["user"],
-        json!(["sam"])
-    );
+    assert_eq!(requests[3].1["query"], json!({"match_all": {}}));
 }
 
 #[test]

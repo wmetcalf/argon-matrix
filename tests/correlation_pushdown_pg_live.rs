@@ -359,3 +359,32 @@ fn cross_store_mongo_plus_postgres() {
     analysis.drop().run().ok();
     pgc.batch_execute("DROP TABLE ca_xstore").ok();
 }
+
+#[test]
+fn pg_correlation_replay_reports_row_decode_failure() {
+    let Ok(conn) = std::env::var("ARGON_MATRIX_PG_TEST") else {
+        return;
+    };
+    let mut client = postgres::Client::connect(&conn, postgres::NoTls).unwrap();
+    client
+        .batch_execute(
+            "DROP TABLE IF EXISTS argon_matrix_corr_bad_row;
+             CREATE TABLE argon_matrix_corr_bad_row (doc jsonb);
+             INSERT INTO argon_matrix_corr_bad_row VALUES (NULL);",
+        )
+        .unwrap();
+    let backend = PostgresCorrelationBackend::connect(
+        &conn,
+        &[("argon_matrix_corr_bad_row", "host", "ts")],
+        FieldMapping::identity("doc_text"),
+        "__corr_key",
+        "__corr_ts",
+    )
+    .unwrap();
+
+    let error = match backend.stream(None) {
+        Ok(_) => panic!("correlation replay accepted an unreadable row"),
+        Err(error) => error,
+    };
+    assert!(error.contains("argon_matrix_corr_bad_row"));
+}

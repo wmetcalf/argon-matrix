@@ -6,7 +6,7 @@
 //!
 //! Covered core (the common case):
 //!   * search-identifiers as a field map (AND) or a list of maps (OR)
-//!   * value modifiers: `contains`, `startswith`, `endswith`, `re`, `all`
+//!   * value modifiers: `contains`, `startswith`, `endswith`, `re`, `cased`, `all`
 //!     (case-insensitive default, like Sigma; `*`/`?` wildcards → regex)
 //!   * scalar / list values (list = OR, or AND under `|all`)
 //!   * conditions: `and`/`or`/`not`/parens, `all of them` / `1 of them` /
@@ -145,8 +145,11 @@ fn compile_field(
     let field = parts.next().unwrap_or("").to_string();
     let mods: Vec<&str> = parts.collect();
     let all = mods.contains(&"all");
-    // The value-shaping modifier (first non-`all`), if any.
-    let shape = mods.iter().find(|m| **m != "all").copied();
+    let cased = mods.contains(&"cased");
+    let shape = mods
+        .iter()
+        .copied()
+        .find(|m| matches!(*m, "contains" | "startswith" | "endswith" | "re"));
     for m in &mods {
         if !matches!(
             *m,
@@ -165,7 +168,7 @@ fn compile_field(
 
     let mut names = Vec::new();
     for val in values {
-        let pred = value_to_predicate(&field, shape, val)?;
+        let pred = value_to_predicate(&field, shape, cased, val)?;
         *counter += 1;
         let name = format!("p{counter}");
         strings.insert(name.clone(), pred);
@@ -179,6 +182,7 @@ fn compile_field(
 fn value_to_predicate(
     field: &str,
     shape: Option<&str>,
+    cased: bool,
     val: &Yaml,
 ) -> Result<serde_json::Value, String> {
     // Numbers/bools compare by equality; strings honour the modifier.
@@ -192,39 +196,48 @@ fn value_to_predicate(
         .as_str()
         .ok_or_else(|| format!("sigma: unsupported value type for `{field}`"))?;
 
-    match shape {
-        Some("re") => Ok(serde_json::json!({ "buffer": field, "re": s })),
-        // `contains` with no wildcard → a literal content match (atom-friendly).
-        Some("contains") if !s.contains(['*', '?']) => {
-            Ok(serde_json::json!({ "buffer": field, "content": s, "nocase": true }))
-        }
-        Some("contains") => Ok(serde_json::json!({ "buffer": field, "re": sigma_re(s, "", "") })),
-        Some("startswith") => {
-            Ok(serde_json::json!({ "buffer": field, "re": sigma_re(s, "^", "") }))
-        }
-        Some("endswith") => Ok(serde_json::json!({ "buffer": field, "re": sigma_re(s, "", "$") })),
-        // default: case-insensitive exact match (honouring `*`/`?` wildcards).
-        _ => Ok(serde_json::json!({ "buffer": field, "re": sigma_re(s, "^", "$") })),
+    if shape == Some("re") {
+        return Ok(serde_json::json!({ "buffer": field, "re": s }));
     }
-}
 
-/// Build a case-insensitive regex from a Sigma string value: escape regex
-/// metacharacters, translate Sigma wildcards (`*`→`.*`, `?`→`.`), and anchor.
-fn sigma_re(s: &str, prefix: &str, suffix: &str) -> String {
-    let mut body = String::with_capacity(s.len() + 4);
-    for c in s.chars() {
+    let mut chars = s.chars().peekable();
+    let pattern = std::iter::from_fn(move || {
+        let c = chars.next()?;
+        if c == '\\' && matches!(chars.peek(), Some('\\' | '*' | '?')) {
+            return chars.next().map(|escaped| (escaped, false));
+        }
+        Some((c, matches!(c, '*' | '?')))
+    });
+    // Atom-friendly literal contains, including patterns with escaped wildcards.
+    if shape == Some("contains") && !pattern.clone().any(|(_, wildcard)| wildcard) {
+        let literal: String = pattern.map(|(c, _)| c).collect();
+        return Ok(serde_json::json!({ "buffer": field, "content": literal, "nocase": !cased }));
+    }
+
+    let (prefix, suffix) = match shape {
+        Some("contains") => ("", ""),
+        Some("startswith") => ("^", ""),
+        Some("endswith") => ("", "$"),
+        _ => ("^", "$"),
+    };
+    let mut re = String::with_capacity(s.len() + 6);
+    if !cased {
+        re.push_str("(?i)");
+    }
+    re.push_str(prefix);
+    for (c, wildcard) in pattern {
         match c {
-            '*' => body.push_str(".*"),
-            '?' => body.push('.'),
-            // regex metacharacters → escaped literal
-            '.' | '+' | '(' | ')' | '[' | ']' | '{' | '}' | '^' | '$' | '|' | '\\' => {
-                body.push('\\');
-                body.push(c);
+            '*' if wildcard => re.push_str(".*"),
+            '?' if wildcard => re.push('.'),
+            '.' | '+' | '(' | ')' | '[' | ']' | '{' | '}' | '^' | '$' | '|' | '\\' | '*' | '?' => {
+                re.push('\\');
+                re.push(c);
             }
-            _ => body.push(c),
+            _ => re.push(c),
         }
     }
-    format!("(?i){prefix}{body}{suffix}")
+    re.push_str(suffix);
+    Ok(serde_json::json!({ "buffer": field, "re": re }))
 }
 
 /// Rewrite the Sigma `condition` into an argon boolean condition by substituting each

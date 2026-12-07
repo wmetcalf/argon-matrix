@@ -163,3 +163,77 @@ fn native_does_not_truncate_large_corpus() {
     // Generic (candidates = all_ids full window) must also return all N.
     assert_eq!(store.scan_with(&b, Methodology::Generic).len(), N);
 }
+
+#[test]
+fn generic_fetch_exceeds_sqlite_variable_limit() {
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    conn.execute_batch(
+        r#"CREATE TABLE corpus (id TEXT PRIMARY KEY, doc TEXT);
+           WITH RECURSIVE ids(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM ids WHERE n<33000)
+           INSERT INTO corpus SELECT CAST(n AS TEXT),
+               CASE WHEN n=33000 THEN '{"body":"evil"}' ELSE '{"body":"clean"}' END
+           FROM ids;"#,
+    )
+    .unwrap();
+    let backend = SqliteBackend::from_connection(conn, "corpus", "id", "doc");
+    let scanner = StoreScanner::new(ruleset(RULES));
+    let detections = scanner.scan_with(&backend, Methodology::Generic);
+    assert_eq!(detections.len(), 2);
+    assert!(detections.iter().any(|d| d.rule_id == "c:evil"));
+}
+
+#[test]
+fn checked_sqlite_scans_agree_with_full_scan() {
+    let rules = ruleset(RULES);
+    let backend = backend();
+    for method in [Methodology::Generic, Methodology::Native, Methodology::Auto] {
+        assert_eq!(
+            keys(backend.scan_checked(&rules, method).unwrap()),
+            full_scan(&rules)
+        );
+    }
+}
+
+#[test]
+fn checked_sqlite_scans_report_invalid_json() {
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    conn.execute_batch(
+        r#"CREATE TABLE corpus (id TEXT PRIMARY KEY, doc TEXT);
+           INSERT INTO corpus VALUES ('valid', '{"body":"evil"}'), ('broken', '{');"#,
+    )
+    .unwrap();
+    let backend = SqliteBackend::from_connection(conn, "corpus", "id", "doc");
+    let rules = ruleset(RULES);
+
+    for method in [Methodology::Generic, Methodology::Native, Methodology::Auto] {
+        let error = backend.scan_checked(&rules, method).unwrap_err();
+        assert!(error.to_string().contains("broken"));
+        assert!(error.to_string().contains("invalid JSON"));
+    }
+
+    let scanner = StoreScanner::new(rules);
+    assert_eq!(scanner.scan_with(&backend, Methodology::Generic).len(), 2);
+    assert_eq!(scanner.scan_with(&backend, Methodology::Native).len(), 2);
+}
+
+#[test]
+fn checked_sqlite_scans_report_null_ids_even_on_nonmatching_rows() {
+    for body in ["clean", "evil"] {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE corpus (id TEXT PRIMARY KEY, doc TEXT)")
+            .unwrap();
+        let doc = json!({"body": body});
+        conn.execute("INSERT INTO corpus VALUES (NULL, ?1)", [doc.to_string()])
+            .unwrap();
+        let backend = SqliteBackend::from_connection(conn, "corpus", "id", "doc");
+        let rules = ruleset(RULES);
+        for method in [Methodology::Generic, Methodology::Native, Methodology::Auto] {
+            let error = backend.scan_checked(&rules, method).unwrap_err();
+            assert!(error.contains("id"), "{error}");
+        }
+
+        let expected = keys(rules.scan(&Document::from_json(&doc)));
+        let scanner = StoreScanner::new(rules);
+        assert_eq!(keys(scanner.native_detections(&backend).unwrap()), expected);
+    }
+}

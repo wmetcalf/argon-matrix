@@ -11,6 +11,14 @@ use argon_matrix::ffi::{
     argon_matrix_state_free, argon_matrix_state_new, argon_matrix_string_free,
 };
 
+#[test]
+fn abi_reports_the_engine_crate_version() {
+    let ptr = argon_matrix::ffi::argon_matrix_version();
+    assert!(!ptr.is_null());
+    let version = unsafe { CStr::from_ptr(ptr) }.to_str().unwrap();
+    assert_eq!(version, env!("CARGO_PKG_VERSION"));
+}
+
 fn cstr(s: &str) -> CString {
     CString::new(s).unwrap()
 }

@@ -128,6 +128,55 @@ assert out_obj.enrichments[0].input_bytes == b"BLOB:raw"
 }
 
 #[test]
+fn python_enrichment_projection_round_trips_structured_and_binary_values() {
+    Python::with_gil(|py| {
+        let m = PyModule::new(py, "argon-matrix").unwrap();
+        m.add_class::<argon_matrix::python::PyRuleSet>().unwrap();
+        let globals = PyDict::new(py);
+        globals
+            .set_item("RuleSet", m.getattr("RuleSet").unwrap())
+            .unwrap();
+        py.run(
+            cr#"
+import json
+
+rs = RuleSet("""[
+    {"id":"parse","name":"parse","category":"test","severity":1,"silent":true,
+     "strings":{"gate":{"buffer":"input","content":"sample"}},"condition":"gate",
+     "enrich":{"when":"gate","tool":"parser","input":"input","as":"parsed","contract":"json",
+         "outputs":[{"as":"artifact","path":"result"},
+                    {"as":"label","path":"label"},
+                    {"as":"blob","path":"payload","decode":"base64"}]}},
+    {"id":"fields","name":"fields","category":"test","severity":1,
+     "strings":{"field":{"path":"artifact.items[0].status","content":"ok"},
+                "raw":{"buffer":"blob","hex":"00 FF"},
+                "text":{"buffer":"label","content":"ready"}},
+     "condition":"field and raw and text"}
+]""")
+event = {"input": "sample"}
+request, = rs.scan_enriched_obj(event).enrichments
+envelope = {"result": {"items": [{"status": "ok"}], "count": 3, "found": True, "metadata": None},
+            "label": "ready", "payload": "AP8="}
+extra = {"parsed": envelope, **request.project(json.dumps(envelope).encode())}
+assert extra["artifact"] == envelope["result"], extra
+assert extra["label"] == "ready", extra
+assert extra["blob"] == bytes([0, 255]), extra
+legacy = request.project(json.dumps(envelope).encode(), native=False)
+assert json.loads(legacy["artifact"]) == envelope["result"]
+assert legacy["label"] == b"ready"
+assert legacy["blob"] == bytes([0, 255])
+out = rs.scan_enriched_obj(event, extra)
+assert out.enrichments == [], out.enrichments
+assert [d["rule_id"] for d in json.loads(out.detections)] == ["fields"], out.detections
+"#,
+            Some(&globals),
+            None,
+        )
+        .unwrap();
+    });
+}
+
+#[test]
 fn python_stateful_correlation() {
     Python::with_gil(|py| {
         let m = PyModule::new(py, "argon-matrix").unwrap();
