@@ -2,7 +2,9 @@
 //!
 //! Exposes a `RuleSet` class mirroring the core engine: construct it from a
 //! ruleset-JSON string, then `scan_json` / `scan_bytes` to get the detections as
-//! a JSON string. Errors map to Python `ValueError`.
+//! a JSON string. JSON parse errors, including the parser's nesting limit, raise
+//! `ValueError`. A native object or structured enrichment value that exceeds the
+//! flatten depth cap raises `IncompleteScanError`, a `ValueError` subclass.
 //!
 //! Two build paths select different pyo3 interpreter-linking features (enable
 //! exactly one):
@@ -21,9 +23,39 @@ use pyo3::types::{PyBool, PyByteArray, PyBytes, PyDict, PyList, PyString, PyTupl
 
 use crate::enrich::{InputSource, ScanOutcome};
 use crate::model::{Document, Shape, TreeSource, Value};
-use crate::rule::Contract;
-use crate::scanner::RuleSet as CoreRuleSet;
+use crate::rule::{Contract, Detection};
+use crate::scanner::{IncompleteScan, RuleSet as CoreRuleSet};
 use crate::state::MemoryState as CoreMemoryState;
+
+pyo3::create_exception!(
+    argon_matrix,
+    IncompleteScanError,
+    PyValueError,
+    "The structured walk stopped at the flatten depth cap. The exception exposes \
+     provisional results in `partial_detections_json` and the number of omitted subtrees \
+     in `flatten_truncations`. Omitted fields can change which rules match."
+);
+
+/// Detections JSON for a complete scan; [`IncompleteScanError`] (carrying the partial
+/// detections and the cut count) for a truncated one — never a silent "no match".
+fn checked_json(res: Result<Vec<Detection>, IncompleteScan>) -> PyResult<String> {
+    match res {
+        Ok(dets) => serde_json::to_string(&dets).map_err(|e| PyValueError::new_err(e.to_string())),
+        Err(e) => Err(incomplete_err(&e)),
+    }
+}
+
+fn incomplete_err(e: &IncompleteScan) -> PyErr {
+    let partial = serde_json::to_string(&e.detections).ok();
+    let error = IncompleteScanError::new_err(e.to_string());
+    Python::with_gil(|py| -> PyResult<()> {
+        let value = error.value(py);
+        value.setattr("partial_detections_json", partial)?;
+        value.setattr("flatten_truncations", e.flatten_truncations)
+    })
+    .err()
+    .unwrap_or(error)
+}
 
 /// Flatten a native Python object into argon-matrix nodes — WITHOUT a JSON round-trip, so
 /// `bytes`/`bytearray`/`memoryview` are preserved as [`Value::Bytes`] (binary that
@@ -361,8 +393,7 @@ impl PyRuleSet {
     fn scan_json(&self, doc_json: &str) -> PyResult<String> {
         let value: serde_json::Value = serde_json::from_str(doc_json)
             .map_err(|e| PyValueError::new_err(format!("invalid document JSON: {e}")))?;
-        let dets = self.inner.scan(&Document::from_json(&value));
-        serde_json::to_string(&dets).map_err(|e| PyValueError::new_err(e.to_string()))
+        checked_json(self.inner.scan_checked(&Document::from_json(&value)))
     }
 
     /// Scan a raw byte buffer; returns the detections as a JSON string.
@@ -375,9 +406,11 @@ impl PyRuleSet {
     /// (`bytes`/`bytearray`/`memoryview`) — preserving binary as bytes (no JSON
     /// round-trip). `dict` keys are buffer names, so one rule can match structured
     /// fields and a binary blob in the same object. Returns the detections JSON.
+    ///
+    /// Raises `IncompleteScanError` (a `ValueError`) when the object is nested deeper
+    /// than the flatten depth cap: the result is then not a clean miss.
     fn scan_obj(&self, obj: &Bound<'_, PyAny>) -> PyResult<String> {
-        let dets = self.inner.scan(&Document::from_tree(obj));
-        serde_json::to_string(&dets).map_err(|e| PyValueError::new_err(e.to_string()))
+        checked_json(self.inner.scan_checked(&Document::from_tree(obj)))
     }
 
     /// Content-gated detection-as-code, two-channel: scan a JSON document and
@@ -411,7 +444,11 @@ impl PyRuleSet {
         let mut doc = Document::from_json(&value);
         inject_extra(&mut doc, extra)?;
         inject_files(&mut doc, files)?;
-        to_py_outcome(self.inner.scan_enriched(&doc))
+        to_py_outcome(
+            self.inner
+                .scan_enriched_checked(&doc)
+                .map_err(|error| incomplete_err(&error))?,
+        )
     }
 
     /// Like [`scan_enriched_json`](Self::scan_enriched_json) but over a native
@@ -426,7 +463,11 @@ impl PyRuleSet {
         let mut doc = Document::from_tree(obj);
         inject_extra(&mut doc, extra)?;
         inject_files(&mut doc, files)?;
-        to_py_outcome(self.inner.scan_enriched(&doc))
+        to_py_outcome(
+            self.inner
+                .scan_enriched_checked(&doc)
+                .map_err(|error| incomplete_err(&error))?,
+        )
     }
 
     /// Scan one JSON event in a correlation stream against a persistent
@@ -446,11 +487,11 @@ impl PyRuleSet {
     ) -> PyResult<String> {
         let value: serde_json::Value = serde_json::from_str(doc_json)
             .map_err(|e| PyValueError::new_err(format!("invalid document JSON: {e}")))?;
-        let mut st = state.borrow_mut();
-        let dets = self
+        let doc = Document::from_json(&value);
+        let result = self
             .inner
-            .scan_stateful(&Document::from_json(&value), &mut st.inner);
-        serde_json::to_string(&dets).map_err(|e| PyValueError::new_err(e.to_string()))
+            .scan_stateful_checked(&doc, &mut state.borrow_mut().inner);
+        checked_json(result)
     }
 
     /// Like [`scan_stateful_json`](Self::scan_stateful_json) but over a native
@@ -460,11 +501,11 @@ impl PyRuleSet {
         obj: &Bound<'_, PyAny>,
         state: &Bound<'_, PyMemoryState>,
     ) -> PyResult<String> {
-        let mut st = state.borrow_mut();
-        let dets = self
+        let doc = Document::from_tree(obj);
+        let result = self
             .inner
-            .scan_stateful(&Document::from_tree(obj), &mut st.inner);
-        serde_json::to_string(&dets).map_err(|e| PyValueError::new_err(e.to_string()))
+            .scan_stateful_checked(&doc, &mut state.borrow_mut().inner);
+        checked_json(result)
     }
 
     /// Human-readable explanation of why each rule did or didn't match `doc_json`
@@ -514,5 +555,9 @@ fn argon_matrix(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyMemoryState>()?;
     m.add_class::<PyScanOutcome>()?;
     m.add_class::<PyEnrichmentRequest>()?;
+    m.add(
+        "IncompleteScanError",
+        m.py().get_type::<IncompleteScanError>(),
+    )?;
     Ok(())
 }

@@ -238,3 +238,82 @@ assert '"rule_id":"x:mix"' in hit_nested, hit_nested
         .unwrap();
     });
 }
+
+/// A 5000-deep native object with the matching leaf at the bottom must never come back
+/// as "no match": every object scan raises `IncompleteScanError` (a `ValueError`)
+/// carrying the message, the partial detections JSON, and the cut count.
+#[test]
+fn python_deep_document_raises_incomplete_never_a_silent_miss() {
+    Python::with_gil(|py| {
+        let m = PyModule::new(py, "argon-matrix").unwrap();
+        m.add_class::<argon_matrix::python::PyRuleSet>().unwrap();
+        m.add_class::<argon_matrix::python::PyMemoryState>()
+            .unwrap();
+        let globals = PyDict::new(py);
+        globals
+            .set_item("RuleSet", m.getattr("RuleSet").unwrap())
+            .unwrap();
+        globals
+            .set_item("MemoryState", m.getattr("MemoryState").unwrap())
+            .unwrap();
+        globals
+            .set_item(
+                "IncompleteScanError",
+                py.get_type::<argon_matrix::python::IncompleteScanError>(),
+            )
+            .unwrap();
+        py.run(
+            cr#"
+import json
+rs = RuleSet('[{"id":"x:deep","name":"n","category":"c","severity":50,"strings":{"u":{"buffer":"url","content":"evil.example"}},"condition":"u"}]')
+deep = {"url": "http://evil.example"}
+for _ in range(5000):
+    deep = {"n": deep}
+
+assert issubclass(IncompleteScanError, ValueError)
+
+def incomplete(call, expected_ids=()):
+    try:
+        call()
+    except IncompleteScanError as e:
+        assert "incomplete" in str(e), str(e)
+        assert len(e.args) == 1, e.args
+        dets = json.loads(e.partial_detections_json)
+        assert [d["rule_id"] for d in dets] == list(expected_ids), dets
+        assert e.flatten_truncations >= 1, e.flatten_truncations
+        assert e.partial_detections_json not in str(e), str(e)
+        return True
+    return False
+
+assert incomplete(lambda: rs.scan_obj(deep)), "scan_obj read a truncated document as a miss"
+assert incomplete(lambda: rs.scan_enriched_obj(deep)), "scan_enriched_obj"
+assert incomplete(lambda: rs.scan_stateful_obj(deep, MemoryState())), "scan_stateful_obj"
+assert incomplete(lambda: rs.scan_enriched_json("{}", extra={"artifact": deep}))
+assert incomplete(
+    lambda: rs.scan_obj({"url": "http://evil.example", "nested": deep}),
+    ("x:deep",),
+)
+
+# A shallow field on a partial event would normally write state.
+rs_with_state = RuleSet('''[
+  {"id":"set:seen","name":"seen","category":"c","severity":50,
+   "key":[{"path":"job"}],"strings":{"u":{"buffer":"url","content":"example.test"}},
+   "condition":"u","state":{"set":"seen"}}
+]''')
+state = MemoryState()
+event = {"job": "A", "url": "https://example.test"}
+assert incomplete(lambda: rs_with_state.scan_stateful_obj({**event, "nested": deep}, state))
+assert state.key_count() == 0
+assert json.loads(rs_with_state.scan_stateful_obj(event, state))
+assert state.key_count() == 1
+
+# within the cap: an ordinary match, no exception
+shallow = {"n": {"n": {"url": "http://evil.example"}}}
+assert '"rule_id":"x:deep"' in rs.scan_obj(shallow)
+"#,
+            Some(&globals),
+            None,
+        )
+        .unwrap();
+    });
+}

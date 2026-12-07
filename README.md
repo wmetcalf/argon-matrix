@@ -211,6 +211,24 @@ The PyO3 surface drives it too: `RuleSet.scan_enriched_json` / `scan_enriched_ob
 return a `ScanOutcome` (`detections` JSON + pending `EnrichmentRequest`s) and accept
 an `extra` dict of fulfilled buffers for rescanning.
 
+For structured input that exceeds the flatten depth cap, Python raises
+`argon_matrix.IncompleteScanError`, a `ValueError` subclass. Read
+`partial_detections_json` and `flatten_truncations` from the exception.
+The JSON attribute is `None` if the partial results could not be serialized.
+Treat the partial detections as provisional. Fields beyond the depth cap can
+change rule outcomes, including exclusions.
+Handle it before a general `ValueError` handler to distinguish partial scans
+from JSON parse errors. JSON text that exceeds the parser's nesting limit
+raises `ValueError` during parsing.
+
+Stateful scans reject truncated input before writing state and report an empty
+partial-detections list. For enrichment, retry with shallower input to obtain
+the pending requests.
+
+Rust callers can check structured coverage with `RuleSet::scan_checked`,
+`scan_enriched_checked`, or `scan_stateful_checked`. Use
+`scan_with_diagnostics` to inspect other scan limits.
+
 Still open (see `DESIGN.md` §11.2): a
 Postgres-backed `CorrelationStore`; `schemas/detection.schema.json`;
 corpus/campaign scope; and validating `pg-live` against a argon-matrix-shaped corpus

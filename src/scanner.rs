@@ -504,6 +504,48 @@ impl RuleSet {
         (detections, diagnostics)
     }
 
+    /// Run a stateless scan and return [`IncompleteScan`] if structured
+    /// flattening cut any subtree. The error carries the detections from the
+    /// nodes that were available.
+    ///
+    /// For the other runtime scan limits, use [`Self::scan_with_diagnostics`].
+    pub fn scan_checked(&self, doc: &Document) -> Result<Vec<Detection>, IncompleteScan> {
+        let detections = self.scan(doc);
+        incomplete_if_truncated(doc, detections)
+    }
+}
+
+/// `Ok(detections)` for a fully-walked document; [`IncompleteScan`] when its flatten
+/// walk was cut. Shared by every checked entry point (plain, enriched, stateful).
+pub(crate) fn incomplete_if_truncated(
+    doc: &Document,
+    detections: Vec<Detection>,
+) -> Result<Vec<Detection>, IncompleteScan> {
+    match doc.flatten_truncations() {
+        0 => Ok(detections),
+        n => Err(IncompleteScan {
+            detections,
+            flatten_truncations: n,
+        }),
+    }
+}
+
+/// A scan that covered only the part of the document reached by structured
+/// flattening. The error contains provisional detections and the number of
+/// subtrees omitted at the depth cap. Omitted fields can change rule outcomes,
+/// including matches that depend on an exclusion. Checked stateful scans stop
+/// before evaluation, so their error contains no detections.
+#[derive(Debug, Clone, thiserror::Error)]
+#[error(
+    "scan incomplete: {flatten_truncations} sub-tree(s) nested deeper than the flatten \
+     depth cap were not scanned"
+)]
+pub struct IncompleteScan {
+    pub detections: Vec<Detection>,
+    pub flatten_truncations: usize,
+}
+
+impl RuleSet {
     /// Create a [`Profile`] sized for this ruleset (use with
     /// [`scan_profiled`](Self::scan_profiled)).
     pub fn profile(&self) -> Profile {
@@ -649,6 +691,18 @@ impl RuleSet {
                 is_cand[ri] = true;
             }
         }
+    }
+
+    /// Scan a stateful event after checking its structured walk completed.
+    /// An incomplete document returns an error with no detections and leaves
+    /// the store untouched.
+    pub fn scan_stateful_checked(
+        &self,
+        doc: &Document,
+        store: &mut dyn StateStore,
+    ) -> Result<Vec<Detection>, IncompleteScan> {
+        incomplete_if_truncated(doc, Vec::new())?;
+        Ok(self.scan_stateful(doc, store))
     }
 
     /// Stateful streaming scan: evaluate `doc` as one event in a correlation

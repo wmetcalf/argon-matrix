@@ -23,7 +23,9 @@ use crate::model::Document;
 use crate::rule::{
     Contract, Decode, Detection, Enrichment, InputSpec, OnMissing, OutputProjection, Rule,
 };
-use crate::scanner::{resolve_scope, under_instance, Resolved, RuleSet};
+use crate::scanner::{
+    incomplete_if_truncated, resolve_scope, under_instance, IncompleteScan, Resolved, RuleSet,
+};
 
 /// SHA-256 of a buffer's bytes. The content-addressed identity used to collapse
 /// duplicate callouts: same `(tool, digest)` ⇒ same work, so it is keyed on the
@@ -292,6 +294,18 @@ pub trait Enricher {
 }
 
 impl RuleSet {
+    /// Collect detections and enrichment requests after checking structural coverage.
+    /// A truncated document returns its partial detections in [`IncompleteScan`].
+    /// The caller can retry with shallower input to collect enrichment requests.
+    pub fn scan_enriched_checked(&self, doc: &Document) -> Result<ScanOutcome, IncompleteScan> {
+        let outcome = self.scan_enriched(doc);
+        let detections = incomplete_if_truncated(doc, outcome.detections)?;
+        Ok(ScanOutcome {
+            detections,
+            ..outcome
+        })
+    }
+
     /// Pure two-channel scan: the detections a normal [`scan`](RuleSet::scan) finds,
     /// plus an [`EnrichmentRequest`] for every rule whose gate predicate fired but
     /// whose output buffer is absent. Executes nothing — the host fulfils the

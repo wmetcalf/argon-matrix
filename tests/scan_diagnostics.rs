@@ -157,3 +157,58 @@ fn flatten_truncation_surfaced_in_scan() {
         "flatten truncation surfaced via scan"
     );
 }
+
+/// A document nested far past the flatten cap with the matching leaf at the bottom: the
+/// plain `scan` answers "no match" (the walk stopped at the cap), so the checked scan
+/// must REFUSE to read that as clean — an explicit incomplete status carrying the cut
+/// count and whatever the scanned part did match. Runs on a big stack: building and
+/// dropping a 5000-deep `serde_json::Value` recurses.
+#[test]
+fn a_5000_deep_document_is_incomplete_never_a_silent_miss() {
+    std::thread::Builder::new()
+        .stack_size(64 * 1024 * 1024)
+        .spawn(|| {
+            let rules = r#"[{"id":"r","name":"n","category":"c","severity":50,
+                "strings":{"u":{"buffer":"url","content":"evil.example"}},"condition":"u"}]"#;
+            let rs = RuleSet::from_json(rules).unwrap();
+            let mut v = serde_json::json!({"url": "http://evil.example"});
+            for _ in 0..5000 {
+                v = serde_json::Value::Object(serde_json::Map::from_iter([("n".into(), v)]));
+            }
+            let doc = Document::from_json(&v);
+            assert!(doc.flatten_truncations() > 0);
+            let err = rs
+                .scan_checked(&doc)
+                .expect_err("a truncated document must not scan as complete");
+            assert!(err.flatten_truncations > 0);
+            assert!(err.detections.is_empty());
+            assert!(err.to_string().contains("incomplete"), "{err}");
+
+            // The same leaf within the cap is an ordinary, complete match.
+            let shallow = serde_json::json!({"a": {"b": {"url": "http://evil.example"}}});
+            let dets = rs.scan_checked(&Document::from_json(&shallow)).unwrap();
+            assert_eq!(dets.len(), 1);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn truncated_rule_matches_are_provisional() {
+    let rs = RuleSet::from_json(
+        r#"[{"id":"r","name":"n","category":"c","severity":50,
+        "strings":{"m":{"buffer":"title","content":"Review"},
+                   "skip":{"buffer":"status","content":"Skip"}},
+        "condition":"m and not skip"}]"#,
+    )
+    .unwrap();
+    let input = serde_json::json!({"title": "Review", "details": {"status": "Skip"}});
+    let partial = Document::from_tree_with_max_depth(&input, 1);
+    let incomplete = rs.scan_checked(&partial).unwrap_err();
+    assert_eq!(incomplete.flatten_truncations, 1);
+    assert_eq!(incomplete.detections[0].rule_id, "r");
+
+    let complete = Document::from_json(&input);
+    assert!(rs.scan_checked(&complete).unwrap().is_empty());
+}

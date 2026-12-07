@@ -93,8 +93,8 @@ pub use rule::{
     RangeAnchor, Rule, RulePrefilterIr, SameGroup, Scope, StateOp, ToolDef,
 };
 pub use scanner::{
-    BuildError, CompileError, CorrelationTrace, EventBatch, EventStream, Profile, RuleProfile,
-    RuleSet, ScanScratch, ScopeInstanceTrace, ScopeTrace, StateTermTrace,
+    BuildError, CompileError, CorrelationTrace, EventBatch, EventStream, IncompleteScan, Profile,
+    RuleProfile, RuleSet, ScanScratch, ScopeInstanceTrace, ScopeTrace, StateTermTrace,
 };
 pub use state::{MemoryState, StateStore};
 #[cfg(feature = "store")]
