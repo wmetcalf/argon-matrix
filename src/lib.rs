@@ -40,6 +40,8 @@ pub mod model;
 mod mpm;
 #[cfg(any(feature = "python", feature = "python-extension"))]
 pub mod python;
+#[cfg(feature = "vectorscan")]
+mod regex_gate;
 
 #[cfg(all(feature = "python", feature = "python-extension"))]
 compile_error!(

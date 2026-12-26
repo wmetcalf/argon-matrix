@@ -42,6 +42,10 @@ use crate::rule::Rule;
 
 /// Import a YARA ruleset (subset) into compiled argon-matrix [`Rule`]s.
 pub fn import(src: &str) -> Result<Vec<Rule>, String> {
+    import_with(src, &crate::Config::default())
+}
+
+pub(crate) fn import_with(src: &str, config: &crate::Config) -> Result<Vec<Rule>, String> {
     let clean = strip_comments(src)?;
     let chars: Vec<char> = clean.chars().collect();
     // Pre-pass: collect every rule name so a bare rule-name in a condition is
@@ -60,7 +64,7 @@ pub fn import(src: &str) -> Result<Vec<Rule>, String> {
         return Err("no `rule` definitions found".into());
     }
     let json = serde_json::to_string(&Value::Array(rules)).map_err(|e| e.to_string())?;
-    crate::parse_ruleset(&json).map_err(|e| e.to_string())
+    crate::parse_ruleset_with(&json, config).map_err(|e| e.to_string())
 }
 
 /// Names of every `rule <name>` in the source (bodies skipped via brace matching),

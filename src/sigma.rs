@@ -25,6 +25,10 @@ use crate::rule::Rule;
 /// Import one or more Sigma YAML rules (a single rule, a YAML list, or `---`-separated
 /// documents) into compiled argon-matrix rules.
 pub fn import(yaml: &str) -> Result<Vec<Rule>, String> {
+    import_with(yaml, &crate::Config::default())
+}
+
+pub(crate) fn import_with(yaml: &str, config: &crate::Config) -> Result<Vec<Rule>, String> {
     let mut rules = Vec::new();
     for doc in serde_norway::Deserializer::from_str(yaml) {
         let v = Yaml::deserialize(doc).map_err(|e| format!("sigma: YAML parse error: {e}"))?;
@@ -43,7 +47,7 @@ pub fn import(yaml: &str) -> Result<Vec<Rule>, String> {
     }
     // Compile via the DSL — the argon JSON we emit is the single source of truth.
     let json = serde_json::Value::Array(rules);
-    crate::dsl::parse_ruleset(&json.to_string()).map_err(|e| format!("sigma: {e}"))
+    crate::dsl::parse_ruleset_with(&json.to_string(), config).map_err(|e| format!("sigma: {e}"))
 }
 
 /// Translate one Sigma rule (YAML mapping) into an argon DSL rule (JSON value).

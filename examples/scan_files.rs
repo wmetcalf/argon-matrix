@@ -2,7 +2,7 @@
 //! in-process (raw bytes), and report timing — for comparing against other
 //! scanners (e.g. `time yara -r rules.yar dir`).
 //!
-//! Usage: `scan_files <rules.json|rules.yar> <dir> [--profile]`
+//! Usage: `scan_files <rules.json|rules.yar> <dir> [--profile] [--grouped-regex-prefilter]`
 //! With `--profile`, also print per-rule profiling (slowest rules first) using
 //! the built-in [`RuleSet::scan_profiled`].
 
@@ -10,19 +10,20 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::Instant;
 
-use argon_matrix::{import_yara, parse_ruleset, Document, RuleSet};
+use argon_matrix::{Document, RuleSet};
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 3 {
         eprintln!(
-            "usage: {} <rules.json|rules.yar> <dir> [--profile] [--cutoff=N] [--backend=aho|vectorscan] [--strategy=full|gate|windowed] [--no-gate]",
+            "usage: {} <rules.json|rules.yar> <dir> [--profile] [--cutoff=N] [--backend=aho|vectorscan] [--strategy=full|gate|windowed] [--no-gate] [--grouped-regex-prefilter]",
             args[0]
         );
         std::process::exit(2);
     }
     let flags = &args[3..];
     let profile_on = flags.iter().any(|s| s == "--profile");
+    let grouped_regex_prefilter = flags.iter().any(|s| s == "--grouped-regex-prefilter");
     // `--no-gate` is a back-compat alias for `--strategy=full`.
     let strategy = match flags.iter().find_map(|s| s.strip_prefix("--strategy=")) {
         Some("full") => argon_matrix::MpmStrategy::Full,
@@ -43,19 +44,23 @@ fn main() {
     };
 
     let rules_src = fs::read_to_string(&args[1]).expect("read rules");
-    let rules = if args[1].ends_with(".yar") || args[1].ends_with(".yara") {
-        import_yara(&rules_src).expect("import yara")
-    } else {
-        parse_ruleset(&rules_src).expect("parse rules")
-    };
+    let started = Instant::now();
     let cfg = argon_matrix::Config {
         mpm: backend,
         mpm_atom_max_len: cutoff,
         mpm_strategy: strategy,
+        grouped_regex_prefilter,
         ..argon_matrix::Config::default()
     };
-    let rs = RuleSet::compile_with(rules, &cfg).expect("compile");
-    eprintln!("(backend={backend:?} strategy={strategy:?} cutoff={cutoff:?})");
+    let rs = if args[1].ends_with(".yar") || args[1].ends_with(".yara") {
+        RuleSet::from_yara_with(&rules_src, &cfg).expect("import yara")
+    } else {
+        RuleSet::from_json_with(&rules_src, &cfg).expect("compile")
+    };
+    eprintln!(
+        "(backend={backend:?} strategy={strategy:?} cutoff={cutoff:?} grouped_regex_prefilter={grouped_regex_prefilter} compile={:.3}s)",
+        started.elapsed().as_secs_f64()
+    );
 
     let files: Vec<PathBuf> = fs::read_dir(&args[2])
         .expect("read dir")

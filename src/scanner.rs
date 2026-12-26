@@ -16,6 +16,8 @@ use crate::hashindex::{HashAnchor, HashIndex};
 use crate::matcher::{CmpOp, Matcher, RegexEngine};
 use crate::model::{Document, Node, Selector, Value};
 use crate::mpm::Mpm;
+#[cfg(feature = "vectorscan")]
+use crate::regex_gate::RegexGate;
 use crate::rule::{
     Condition, Detection, ForBinding, ForQuant, IntExpr, Level, OnMissing, Predicate, Quant, Rule,
     SameGroup, Scope, StateOp,
@@ -50,13 +52,17 @@ pub enum BuildError {
 pub struct RuleSet {
     rules: Vec<Rule>,
     /// MPM over atoms from `Selector::Any`/`Path` predicates — scanned against
-    /// every node. `any_atom_rule` maps each atom index → rule.
+    /// every node. `any_atom_rule` maps each unique atom to its subscribers.
     any_mpm: Mpm,
-    any_atom_rule: Vec<usize>,
+    any_atom_rule: AtomSubscribers,
     /// Per-named-buffer MPMs: a `Selector::Name(target)` atom is only scanned
     /// against nodes named `target`, so a rule isn't a candidate when its atom
     /// appears solely in some other buffer. Each carries its own atom→rule map.
-    target_mpm: BTreeMap<String, (Mpm, Vec<usize>)>,
+    target_mpm: BTreeMap<String, (Mpm, AtomSubscribers)>,
+    #[cfg(feature = "vectorscan")]
+    any_regex_gate: Option<(RegexGate, AtomSubscribers)>,
+    #[cfg(feature = "vectorscan")]
+    target_regex_gates: BTreeMap<String, (RegexGate, AtomSubscribers)>,
     /// Stage-1 perceptual-hash prefilter (BK-tree) over `hamming` anchors.
     hash_index: HashIndex,
     /// Rules with no usable anchor at all — always candidates (Stage 2 always runs).
@@ -79,6 +85,165 @@ pub struct RuleSet {
     rule_order: Vec<usize>,
     /// Fail-safe scan resource caps (default: unlimited).
     limits: crate::config::ScanLimits,
+}
+
+#[derive(Debug)]
+struct AtomSubscribers {
+    rules: Vec<usize>,
+    /// Empty when every atom has just one subscriber, which needs only the direct map.
+    ends: Vec<usize>,
+}
+
+enum Subscribers {
+    One(usize),
+    Shared(Vec<usize>),
+}
+
+impl Subscribers {
+    fn len(&self) -> usize {
+        match self {
+            Self::One(_) => 1,
+            Self::Shared(rules) => rules.len(),
+        }
+    }
+
+    fn append_to(self, out: &mut Vec<usize>) {
+        match self {
+            Self::One(rule) => out.push(rule),
+            Self::Shared(rules) => out.extend(rules),
+        }
+    }
+}
+
+fn subscribe<K: Ord>(patterns: &mut BTreeMap<K, Subscribers>, pattern: K, rule: usize) {
+    // Rules are added in index order, so repeated subscriptions to one atom
+    // within a rule are adjacent even if its other atoms are interleaved.
+    patterns
+        .entry(pattern)
+        .and_modify(|subscribers| match subscribers {
+            Subscribers::One(first) if *first != rule => {
+                *subscribers = Subscribers::Shared(vec![*first, rule]);
+            }
+            Subscribers::Shared(rules) if rules.last() != Some(&rule) => rules.push(rule),
+            _ => {}
+        })
+        .or_insert(Subscribers::One(rule));
+}
+
+impl AtomSubscribers {
+    fn from_lists(lists: Vec<Subscribers>) -> Self {
+        let single = lists
+            .iter()
+            .all(|rules| matches!(rules, Subscribers::One(_)));
+        let mut rules = Vec::with_capacity(lists.iter().map(Subscribers::len).sum());
+        let mut ends = if single {
+            Vec::new()
+        } else {
+            Vec::with_capacity(lists.len())
+        };
+        for list in lists {
+            list.append_to(&mut rules);
+            if !single {
+                ends.push(rules.len());
+            }
+        }
+        Self { rules, ends }
+    }
+
+    fn len(&self) -> usize {
+        if self.ends.is_empty() {
+            self.rules.len()
+        } else {
+            self.ends.len()
+        }
+    }
+
+    fn for_atom(&self, atom: usize) -> &[usize] {
+        if self.ends.is_empty() {
+            &self.rules[atom..atom + 1]
+        } else {
+            let start = atom.checked_sub(1).map_or(0, |prev| self.ends[prev]);
+            &self.rules[start..self.ends[atom]]
+        }
+    }
+}
+
+type LiteralAtoms = BTreeMap<Vec<u8>, Subscribers>;
+
+#[cfg(feature = "vectorscan")]
+type RegexExpressions = BTreeMap<String, Subscribers>;
+
+fn build_literal_group(
+    atoms: LiteralAtoms,
+    config: &Config,
+) -> Result<(Mpm, AtomSubscribers), CompileError> {
+    let (patterns, lists): (Vec<_>, Vec<_>) = atoms.into_iter().unzip();
+    let mpm = Mpm::build(&patterns, config.mpm, config.mpm_strategy).map_err(CompileError::Mpm)?;
+    Ok((mpm, AtomSubscribers::from_lists(lists)))
+}
+
+fn scan_literal_group(
+    mpm: &Mpm,
+    subscribers: &AtomSubscribers,
+    buffers: &[&[u8]],
+    seen: &mut Vec<bool>,
+    candidates: &mut [bool],
+) {
+    let mut unseen = subscribers.len();
+    if unseen == 0 || buffers.is_empty() {
+        return;
+    }
+    seen.clear();
+    seen.resize(unseen, false);
+    mpm.scan_buffers(buffers, &mut |atom| {
+        if !seen[atom] {
+            seen[atom] = true;
+            for &rule in subscribers.for_atom(atom) {
+                candidates[rule] = true;
+            }
+            unseen -= 1;
+        }
+        unseen > 0
+    });
+}
+
+#[cfg(feature = "vectorscan")]
+fn build_regex_group(
+    expressions: RegexExpressions,
+    always_evaluate: &mut Vec<usize>,
+) -> Option<(RegexGate, AtomSubscribers)> {
+    if expressions.is_empty() {
+        return None;
+    }
+    let (patterns, lists): (Vec<_>, Vec<_>) = expressions.into_iter().unzip();
+    if let Some(gate) = RegexGate::build(&patterns) {
+        Some((gate, AtomSubscribers::from_lists(lists)))
+    } else {
+        for subscribers in lists {
+            subscribers.append_to(always_evaluate);
+        }
+        None
+    }
+}
+
+#[cfg(feature = "vectorscan")]
+fn scan_regex_group(
+    gate: &RegexGate,
+    subscribers: &AtomSubscribers,
+    buffers: &[&[u8]],
+    candidates: &mut [bool],
+) {
+    if !buffers.is_empty()
+        && !gate.scan_buffers(buffers, &mut |id| {
+            for &rule in subscribers.for_atom(id) {
+                candidates[rule] = true;
+            }
+        })
+    {
+        for &rule in &subscribers.rules {
+            candidates[rule] = true;
+        }
+    }
 }
 
 /// Reusable scratch for [`RuleSet::scan_with`] — currently the Stage-1 candidacy
@@ -208,7 +373,20 @@ impl RuleSet {
     /// config governs both regex/matcher compilation and the MPM backend).
     pub fn from_json_with(json: &str, config: &Config) -> Result<Self, BuildError> {
         let rules = parse_ruleset_with(json, config)?;
-        Ok(Self::compile_with(rules, config)?)
+        Ok(Self::compile_rules(rules, config, true)?)
+    }
+
+    /// Parse a YARA ruleset with explicit engine configuration.
+    pub fn from_yara_with(source: &str, config: &Config) -> Result<Self, String> {
+        let rules = crate::yara::import_with(source, config)?;
+        Self::compile_rules(rules, config, true).map_err(|e| e.to_string())
+    }
+
+    /// Parse a Sigma ruleset with explicit engine configuration.
+    #[cfg(feature = "sigma")]
+    pub fn from_sigma_with(source: &str, config: &Config) -> Result<Self, String> {
+        let rules = crate::sigma::import_with(source, config)?;
+        Self::compile_rules(rules, config, true).map_err(|e| e.to_string())
     }
 
     /// Compile rules with the default [`Config`].
@@ -217,7 +395,24 @@ impl RuleSet {
     }
 
     /// Compile rules, selecting the MPM backend from `config`.
+    /// Externally constructed regexes use their original evaluation path because
+    /// their builder options can differ from the defaults without changing their
+    /// pattern strings. Use a `from_*_with` constructor for grouped regexes.
     pub fn compile_with(rules: Vec<Rule>, config: &Config) -> Result<Self, CompileError> {
+        Self::compile_rules(rules, config, false)
+    }
+
+    fn compile_rules(
+        rules: Vec<Rule>,
+        config: &Config,
+        _regex_options_known: bool,
+    ) -> Result<Self, CompileError> {
+        #[cfg(not(feature = "vectorscan"))]
+        if config.grouped_regex_prefilter {
+            return Err(CompileError::Mpm(
+                "grouped regex prefilter requires the `vectorscan` cargo feature".into(),
+            ));
+        }
         for rule in &rules {
             rule.validate_buffer_contracts()
                 .map_err(CompileError::InvalidRule)?;
@@ -230,14 +425,39 @@ impl RuleSet {
 
         // Atoms partitioned by target: `Selector::Name(buf)` → that buffer's MPM
         // (scanned only against same-named nodes); `Any`/`Path` → the shared MPM.
-        let mut any_atoms: Vec<Vec<u8>> = Vec::new();
-        let mut any_atom_rule: Vec<usize> = Vec::new();
-        let mut by_target: BTreeMap<String, (Vec<Vec<u8>>, Vec<usize>)> = BTreeMap::new();
+        let mut any_atoms = LiteralAtoms::new();
+        let mut by_target: BTreeMap<String, LiteralAtoms> = BTreeMap::new();
+        #[cfg(feature = "vectorscan")]
+        let mut any_regex = RegexExpressions::new();
+        #[cfg(feature = "vectorscan")]
+        let mut regex_by_target: BTreeMap<String, RegexExpressions> = BTreeMap::new();
         let mut hash_index = HashIndex::default();
         let mut no_atom_rules: Vec<usize> = Vec::new();
 
         for (ri, rule) in rules.iter().enumerate() {
-            match rule.prefilter_anchors() {
+            let anchors = rule.prefilter_anchors();
+            #[cfg(feature = "vectorscan")]
+            {
+                // Keep selective literals and hash anchors on their existing path.
+                let weak = anchors.as_ref().is_none_or(|a| {
+                    a.hashes.is_empty() && a.atoms.iter().all(|(_, atom)| atom.len() <= 3)
+                });
+                if let Some(gates) =
+                    (config.grouped_regex_prefilter && _regex_options_known && weak)
+                        .then(|| rule.regex_gate_anchors())
+                        .flatten()
+                {
+                    for (buffer, expression) in gates {
+                        let expressions = match buffer {
+                            Some(name) => regex_by_target.entry(name).or_default(),
+                            None => &mut any_regex,
+                        };
+                        subscribe(expressions, expression, ri);
+                    }
+                    continue;
+                }
+            }
+            match anchors {
                 Some(anchors) if !anchors.atoms.is_empty() || !anchors.hashes.is_empty() => {
                     for (selector, atom) in anchors.atoms {
                         // Optional fast-pattern truncation: a prefix of a required
@@ -247,24 +467,20 @@ impl RuleSet {
                         if let Some(n) = config.mpm_atom_max_len {
                             atom.truncate(n.max(1));
                         }
-                        match selector {
+                        let atoms = match selector {
                             // A real (non-derived) named buffer: scan only nodes
                             // with that name. `cap:` buffers are DERIVED at Stage 2
                             // and absent at Stage 1, so their atoms must go to the
                             // Any-MPM — sound because a capture is a substring of
                             // its source node, which IS present and scanned.
                             Selector::Name(buf) if !buf.starts_with("cap:") => {
-                                let e = by_target.entry(buf).or_default();
-                                e.0.push(atom);
-                                e.1.push(ri);
+                                by_target.entry(buf).or_default()
                             }
                             // Any, Path (over-approx; Stage 2 confirms the path),
                             // and derived `cap:` buffers: scanned against all nodes.
-                            _ => {
-                                any_atoms.push(atom);
-                                any_atom_rule.push(ri);
-                            }
-                        }
+                            _ => &mut any_atoms,
+                        };
+                        subscribe(atoms, atom, ri);
                     }
                     for (reference, max, flat_size) in anchors.hashes {
                         hash_index.insert(HashAnchor {
@@ -280,14 +496,20 @@ impl RuleSet {
             }
         }
 
-        let any_mpm =
-            Mpm::build(&any_atoms, config.mpm, config.mpm_strategy).map_err(CompileError::Mpm)?;
-        let mut target_mpm: BTreeMap<String, (Mpm, Vec<usize>)> = BTreeMap::new();
-        for (buf, (atoms, atom_rule)) in by_target {
-            let mpm =
-                Mpm::build(&atoms, config.mpm, config.mpm_strategy).map_err(CompileError::Mpm)?;
-            target_mpm.insert(buf, (mpm, atom_rule));
+        let (any_mpm, any_atom_rule) = build_literal_group(any_atoms, config)?;
+        let mut target_mpm = BTreeMap::new();
+        for (buf, atoms) in by_target {
+            target_mpm.insert(buf, build_literal_group(atoms, config)?);
         }
+        #[cfg(feature = "vectorscan")]
+        let any_regex_gate = build_regex_group(any_regex, &mut no_atom_rules);
+        #[cfg(feature = "vectorscan")]
+        let target_regex_gates = regex_by_target
+            .into_iter()
+            .filter_map(|(buf, expressions)| {
+                build_regex_group(expressions, &mut no_atom_rules).map(|gate| (buf, gate))
+            })
+            .collect();
 
         let eval_order = rules
             .iter()
@@ -318,6 +540,10 @@ impl RuleSet {
             any_mpm,
             any_atom_rule,
             target_mpm,
+            #[cfg(feature = "vectorscan")]
+            any_regex_gate,
+            #[cfg(feature = "vectorscan")]
+            target_regex_gates,
             hash_index,
             no_atom_rules,
             eval_order,
@@ -649,47 +875,47 @@ impl RuleSet {
         // Over-`max_node_bytes` nodes are skipped HERE too (not just in Stage 2), so
         // a giant hostile node can't force an unbounded prefilter scan.
         let max = self.limits.max_node_bytes;
-        let all_buffers: Vec<&[u8]> = doc
-            .nodes
-            .iter()
-            .filter(|n| !node_over_limit(n, max))
-            .filter_map(|n| n.value.as_bytes())
-            .collect();
-        let any_atom_rule = &self.any_atom_rule;
-        // First-hit-per-pattern: flag the rule on a pattern's first occurrence and
-        // stop the whole scan once every pattern has been seen (candidacy needs no
-        // further occurrences). Falls through to a full scan when some patterns
-        // never occur — but then there is nothing more to find anyway.
-        seen.clear();
-        seen.resize(any_atom_rule.len(), false);
-        let mut unseen = any_atom_rule.len();
-        self.any_mpm.scan_buffers(&all_buffers, &mut |pat| {
-            if !seen[pat] {
-                seen[pat] = true;
-                is_cand[any_atom_rule[pat]] = true;
-                unseen -= 1;
+        let scan_any = self.any_atom_rule.len() != 0;
+        #[cfg(feature = "vectorscan")]
+        let scan_any = scan_any || self.any_regex_gate.is_some();
+        let mut all_buffers = Vec::new();
+        let mut named_buffers: BTreeMap<&str, Vec<&[u8]>> = BTreeMap::new();
+        for node in &doc.nodes {
+            let Some(bytes) = node
+                .value
+                .as_bytes()
+                .filter(|_| !node_over_limit(node, max))
+            else {
+                continue;
+            };
+            if scan_any {
+                all_buffers.push(bytes);
             }
-            unseen > 0
-        });
-        for (target, (mpm, atom_rule)) in &self.target_mpm {
-            let bufs: Vec<&[u8]> = doc
-                .nodes
-                .iter()
-                .filter(|n| &n.name == target && !node_over_limit(n, max))
-                .filter_map(|n| n.value.as_bytes())
-                .collect();
-            if !bufs.is_empty() {
-                seen.clear();
-                seen.resize(atom_rule.len(), false);
-                let mut unseen = atom_rule.len();
-                mpm.scan_buffers(&bufs, &mut |pat| {
-                    if !seen[pat] {
-                        seen[pat] = true;
-                        is_cand[atom_rule[pat]] = true;
-                        unseen -= 1;
-                    }
-                    unseen > 0
-                });
+            let scan_named = self.target_mpm.contains_key(&node.name);
+            #[cfg(feature = "vectorscan")]
+            let scan_named = scan_named || self.target_regex_gates.contains_key(&node.name);
+            if scan_named {
+                named_buffers.entry(&node.name).or_default().push(bytes);
+            }
+        }
+        scan_literal_group(
+            &self.any_mpm,
+            &self.any_atom_rule,
+            &all_buffers,
+            seen,
+            is_cand,
+        );
+        #[cfg(feature = "vectorscan")]
+        if let Some((gate, subscribers)) = &self.any_regex_gate {
+            scan_regex_group(gate, subscribers, &all_buffers, is_cand);
+        }
+        for (target, buffers) in named_buffers {
+            if let Some((mpm, subscribers)) = self.target_mpm.get(target) {
+                scan_literal_group(mpm, subscribers, &buffers, seen, is_cand);
+            }
+            #[cfg(feature = "vectorscan")]
+            if let Some((gate, subscribers)) = self.target_regex_gates.get(target) {
+                scan_regex_group(gate, subscribers, &buffers, is_cand);
             }
         }
         // Stage 1b: perceptual-hash prefilter — query every string node against
@@ -2482,4 +2708,41 @@ fn compute_eval_order(rule: &Rule) -> Result<Vec<usize>, String> {
         ));
     }
     Ok(order)
+}
+
+#[cfg(test)]
+mod prefilter_tests {
+    use super::*;
+
+    #[cfg(feature = "vectorscan")]
+    #[test]
+    fn rejected_regex_database_keeps_all_subscribers_for_exact_evaluation() {
+        let expressions = RegexExpressions::from([
+            ("[".to_string(), Subscribers::Shared(vec![0, 2])),
+            ("valid".to_string(), Subscribers::One(1)),
+        ]);
+        let mut always_evaluate = Vec::new();
+        assert!(build_regex_group(expressions, &mut always_evaluate).is_none());
+        always_evaluate.sort_unstable();
+        assert_eq!(always_evaluate, [0, 1, 2]);
+    }
+
+    #[test]
+    fn a_shared_atom_reaches_every_subscriber_in_order() {
+        let rules = RuleSet::from_json(
+            r#"[
+                {"id":"one","name":"one","category":"test","severity":1,
+                 "strings":{"s":{"content":"shared"}},"condition":"s"},
+                {"id":"two","name":"two","category":"test","severity":1,
+                 "strings":{"s":{"content":"shared"}},"condition":"s"},
+                {"id":"three","name":"three","category":"test","severity":1,
+                 "strings":{"s":{"buffer":"other","content":"shared"}},"condition":"s"}
+            ]"#,
+        )
+        .unwrap();
+        assert_eq!(rules.any_atom_rule.len(), 1);
+        let matches = rules.scan(&Document::from_bytes("data", b"shared".to_vec()));
+        let ids: Vec<_> = matches.iter().map(|d| d.rule_id.as_str()).collect();
+        assert_eq!(ids, ["one", "two"]);
+    }
 }
