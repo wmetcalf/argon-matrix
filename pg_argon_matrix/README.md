@@ -86,3 +86,46 @@ docker run --rm -v "$PWD":/work pg-argon-matrix bash /work/pg_argon_matrix/run-n
 
 Experimental. The `#[pg_test]` suite (`cargo pgrx test pg16`) and the live native
 recall net (`run-native-net.sh`) are green.
+
+## Native BSON
+
+For BSON-backed stores, pass a single complete BSON document as PostgreSQL
+`bytea`. The database keeps the original document and the scanner reads its
+bytes directly. No JSONB conversion is needed. The existing JSONB functions
+remain available.
+
+| Function | Result |
+|---|---|
+| `am_match_bson(bytea, text)` | Boolean indicating at least one detection |
+| `am_scan_bson(bytea, text)` | Ordered detections as JSON text, with NUL escaped |
+
+On open-source DocumentDB 1.3, a query against a view exposing a BSON
+`document` column can use the native send function.
+
+```sql
+SELECT id, am_scan_bson(documentdb_core.bson_send(document), $1)
+FROM scan_source;
+```
+
+Here `$1` is an Argon ruleset in JSON. Supply a relation you control and bind
+the rules as a parameter. The extension needs PostgreSQL access and a matching
+server major version. Installing it does not add commands to the MongoDB wire
+protocol. Avoid calling both functions for the same row if you only need the
+detection array. Each call scans the document.
+
+Strings retain embedded NUL and binary leaves expose their payload as bytes.
+ObjectIds use hexadecimal, dates use signed milliseconds since the epoch,
+and Decimal128 uses text. The binary subtype is not a separate field. The
+adapter rejects unsupported scalars including timestamps, BSON regex objects
+and JavaScript with scope. It rejects inputs over 16 MiB, nesting over 100,
+and path expansion over a 64 MiB accounting budget. Invalid data and incomplete
+scans raise errors. Use trusted rules and set a suitable query timeout.
+
+For comparison with an external scanner, run the example from this directory.
+It reads concatenated BSON records and prints one JSON detection array per
+record. Use the same rule limits when comparing deployments. The example uses
+the library defaults and the SQL functions apply the extension limits.
+
+```sh
+cargo run --release --example bson_stream -- rules.json < documents.bson
+```

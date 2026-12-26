@@ -7,7 +7,7 @@
 //! functions, so a `WHERE am_match(doc, rules)` predicate returns exactly the
 //! rows the engine matches — sound by construction, no document egress.
 //!
-//! Two functions:
+//! JSONB functions (see also the BSON bytea entry points below):
 //!   * `am_match(doc jsonb, rules text) -> bool`  — does any rule fire on `doc`?
 //!   * `am_scan(doc jsonb, rules text)  -> jsonb` — the full `Detection[]` array.
 //!
@@ -25,6 +25,28 @@ use argon_matrix::{parse_ruleset, Config, Document, RuleSet, ScanDiagnostics, Sc
 use pgrx::prelude::*;
 
 ::pgrx::pg_module_magic!(name, version);
+
+/// Scan the original wire bytes without converting BSON to JSONB. Incomplete
+/// coverage must not silently remove a row from a WHERE clause.
+fn bson_hits(doc: &[u8], rules: &str) -> Vec<argon_matrix::Detection> {
+    let doc = Document::from_bson(doc).unwrap_or_else(|e| error!("invalid BSON input: {e}"));
+    let (hits, diagnostics) = compiled(rules).scan_with_diagnostics(&doc);
+    if diagnostics.any_capped() {
+        error!("incomplete BSON scan: {:?}", diagnostics);
+    }
+    hits
+}
+#[pg_extern(immutable, parallel_safe)]
+fn am_match_bson(doc: &[u8], rules: &str) -> bool {
+    !bson_hits(doc, rules).is_empty()
+}
+
+/// JSON text preserves escaped NUL in detection evidence (JSONB cannot).
+#[pg_extern(immutable, parallel_safe)]
+fn am_scan_bson(doc: &[u8], rules: &str) -> String {
+    serde_json::to_string(&bson_hits(doc, rules))
+        .unwrap_or_else(|_| error!("cannot serialize detections"))
+}
 
 /// Bound the per-backend cache so a workload issuing many distinct rule strings
 /// can't grow it without limit (memory). On overflow it is flushed (subsequent
@@ -137,6 +159,20 @@ mod tests {
     fn rules_sql() -> String {
         // Embed the rules as a SQL string literal.
         format!("$rules${}$rules$", RULES)
+    }
+
+    #[pg_test]
+    fn bson_embedded_nul() {
+        // { "body": "a\0evil" } with a literal embedded NUL before the match.
+        let doc = "decode('1600000002626f6479000700000061006576696c0000','hex')";
+        let found =
+            Spi::get_one::<bool>(&format!("SELECT am_match_bson({doc}, {})", rules_sql())).unwrap();
+        assert_eq!(found, Some(true));
+        let hits = Spi::get_one::<String>(&format!("SELECT am_scan_bson({doc}, {})", rules_sql()))
+            .unwrap()
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_str(&hits).unwrap();
+        assert_eq!(json.as_array().unwrap().len(), 2);
     }
 
     #[pg_test]

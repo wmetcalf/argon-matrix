@@ -36,6 +36,8 @@ mod match_ffi;
 #[cfg(all(feature = "capi", feature = "re2", not(target_family = "wasm")))]
 mod re2_backend;
 pub mod minhash;
+#[cfg(feature = "bson")]
+mod bson_input;
 pub mod model;
 mod mpm;
 #[cfg(any(feature = "python", feature = "python-extension"))]

@@ -252,3 +252,10 @@ corpus/campaign scope; and validating `pg-live` against a argon-matrix-shaped co
 ## License
 
 [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE).
+
+### BSON documents
+
+Enable the optional `bson` feature to call `Document::from_bson(&bytes)`.
+It preserves binary payloads and strings containing NUL. The
+[PostgreSQL extension](pg_argon_matrix/README.md#native-bson) exposes this
+adapter for in-database matching.

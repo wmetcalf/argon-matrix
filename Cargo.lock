@@ -47,6 +47,7 @@ name = "argon-matrix"
 version = "0.1.2"
 dependencies = [
  "aho-corasick",
+ "bson",
  "cc",
  "criterion",
  "fancy-regex",
