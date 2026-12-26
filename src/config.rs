@@ -201,8 +201,4 @@ pub struct Config {
     /// [`MpmStrategy::Gate`]). See [`MpmStrategy`] for the trade-offs. Ignored by
     /// the `vectorscan` backend (it self-prefilters). Sound for every value.
     pub mpm_strategy: MpmStrategy,
-    /// Test eligible weakly anchored rules with grouped Vectorscan regexes.
-    /// Requires the `vectorscan` feature. Hits still use the original matcher,
-    /// and an unavailable prefilter admits the rule for exact evaluation.
-    pub grouped_regex_prefilter: bool,
 }

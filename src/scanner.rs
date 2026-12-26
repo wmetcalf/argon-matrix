@@ -373,11 +373,23 @@ impl RuleSet {
     /// config governs both regex/matcher compilation and the MPM backend).
     pub fn from_json_with(json: &str, config: &Config) -> Result<Self, BuildError> {
         let rules = parse_ruleset_with(json, config)?;
+        Ok(Self::compile_rules(rules, config, false)?)
+    }
+
+    /// Parse and enable grouped regex filtering (requires the vectorscan feature).
+    pub fn from_json_grouped(json: &str, config: &Config) -> Result<Self, BuildError> {
+        let rules = parse_ruleset_with(json, config)?;
         Ok(Self::compile_rules(rules, config, true)?)
     }
 
     /// Parse a YARA ruleset with explicit engine configuration.
     pub fn from_yara_with(source: &str, config: &Config) -> Result<Self, String> {
+        let rules = crate::yara::import_with(source, config)?;
+        Self::compile_rules(rules, config, false).map_err(|e| e.to_string())
+    }
+
+    /// Parse and enable grouped regex filtering (requires the vectorscan feature).
+    pub fn from_yara_grouped(source: &str, config: &Config) -> Result<Self, String> {
         let rules = crate::yara::import_with(source, config)?;
         Self::compile_rules(rules, config, true).map_err(|e| e.to_string())
     }
@@ -385,6 +397,13 @@ impl RuleSet {
     /// Parse a Sigma ruleset with explicit engine configuration.
     #[cfg(feature = "sigma")]
     pub fn from_sigma_with(source: &str, config: &Config) -> Result<Self, String> {
+        let rules = crate::sigma::import_with(source, config)?;
+        Self::compile_rules(rules, config, false).map_err(|e| e.to_string())
+    }
+
+    /// Parse and enable grouped regex filtering (requires the vectorscan feature).
+    #[cfg(feature = "sigma")]
+    pub fn from_sigma_grouped(source: &str, config: &Config) -> Result<Self, String> {
         let rules = crate::sigma::import_with(source, config)?;
         Self::compile_rules(rules, config, true).map_err(|e| e.to_string())
     }
@@ -397,7 +416,7 @@ impl RuleSet {
     /// Compile rules, selecting the MPM backend from `config`.
     /// Externally constructed regexes use their original evaluation path because
     /// their builder options can differ from the defaults without changing their
-    /// pattern strings. Use a `from_*_with` constructor for grouped regexes.
+    /// pattern strings. Use a `from_*_grouped` constructor for grouped regexes.
     pub fn compile_with(rules: Vec<Rule>, config: &Config) -> Result<Self, CompileError> {
         Self::compile_rules(rules, config, false)
     }
@@ -405,10 +424,10 @@ impl RuleSet {
     fn compile_rules(
         rules: Vec<Rule>,
         config: &Config,
-        _regex_options_known: bool,
+        grouped: bool,
     ) -> Result<Self, CompileError> {
         #[cfg(not(feature = "vectorscan"))]
-        if config.grouped_regex_prefilter {
+        if grouped {
             return Err(CompileError::Mpm(
                 "grouped regex prefilter requires the `vectorscan` cargo feature".into(),
             ));
@@ -442,10 +461,9 @@ impl RuleSet {
                 let weak = anchors.as_ref().is_none_or(|a| {
                     a.hashes.is_empty() && a.atoms.iter().all(|(_, atom)| atom.len() <= 3)
                 });
-                if let Some(gates) =
-                    (config.grouped_regex_prefilter && _regex_options_known && weak)
-                        .then(|| rule.regex_gate_anchors())
-                        .flatten()
+                if let Some(gates) = (grouped && weak)
+                    .then(|| rule.regex_gate_anchors())
+                    .flatten()
                 {
                     for (buffer, expression) in gates {
                         let expressions = match buffer {

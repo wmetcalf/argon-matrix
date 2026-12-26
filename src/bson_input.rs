@@ -46,13 +46,15 @@ impl Builder {
                 return Ok(());
             }
             B::Array(a) => {
-                for (i, entry) in a.into_iter().enumerate() {
-                    self.visit(
-                        entry.map_err(|e| e.to_string())?,
-                        format!("{path}[{i}]"),
-                        name,
-                        depth + 1,
-                    )?;
+                // RawArray's iterator hides the wire keys. Check them before
+                // constructing paths so skipped or repeated indices cannot be renumbered.
+                let entries = RawDocument::from_bytes(a.as_bytes()).map_err(|e| e.to_string())?;
+                for (i, entry) in entries.iter().enumerate() {
+                    let (index, child) = entry.map_err(|e| e.to_string())?;
+                    if index != i.to_string() {
+                        return Err("noncanonical BSON array index".into());
+                    }
+                    self.visit(child, format!("{path}[{index}]"), name, depth + 1)?;
                 }
                 return Ok(());
             }
@@ -91,6 +93,15 @@ mod tests {
         assert_eq!(doc.nodes[2].name, "ids");
         assert_eq!(doc.nodes[2].value, Value::Int(9));
     }
+    #[test]
+    fn rejects_noncanonical_array_indices() {
+        // Array key "9" cannot be silently reinterpreted as "0".
+        let mut bytes = bson::to_vec(&doc! {"a":["evil"]}).unwrap();
+        let index = bytes.windows(3).position(|w| w == b"\x020\0").unwrap() + 1;
+        bytes[index] = b'9';
+        assert!(Document::from_bson(&bytes).is_err());
+    }
+
     #[test]
     fn no_partial_results() {
         assert!(Document::from_bson(&[6, 0, 0, 0, 1, 0]).is_err());

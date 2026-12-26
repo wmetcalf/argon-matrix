@@ -25,11 +25,8 @@ fn selecting_vectorscan_backend_errors_without_feature() {
 #[cfg(not(feature = "vectorscan"))]
 #[test]
 fn selecting_grouped_regex_prefilter_errors_without_vectorscan() {
-    let config = Config {
-        grouped_regex_prefilter: true,
-        ..Config::default()
-    };
-    let err = RuleSet::from_json_with(SIMPLE, &config).unwrap_err();
+    let config = Config::default();
+    let err = RuleSet::from_json_grouped(SIMPLE, &config).unwrap_err();
     assert!(err.to_string().contains("vectorscan"), "got: {err}");
 }
 

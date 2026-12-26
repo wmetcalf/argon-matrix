@@ -49,13 +49,22 @@ fn main() {
         mpm: backend,
         mpm_atom_max_len: cutoff,
         mpm_strategy: strategy,
-        grouped_regex_prefilter,
         ..argon_matrix::Config::default()
     };
     let rs = if args[1].ends_with(".yar") || args[1].ends_with(".yara") {
-        RuleSet::from_yara_with(&rules_src, &cfg).expect("import yara")
+        if grouped_regex_prefilter {
+            RuleSet::from_yara_grouped(&rules_src, &cfg)
+        } else {
+            RuleSet::from_yara_with(&rules_src, &cfg)
+        }
+        .expect("import yara")
     } else {
-        RuleSet::from_json_with(&rules_src, &cfg).expect("compile")
+        if grouped_regex_prefilter {
+            RuleSet::from_json_grouped(&rules_src, &cfg)
+        } else {
+            RuleSet::from_json_with(&rules_src, &cfg)
+        }
+        .expect("compile")
     };
     eprintln!(
         "(backend={backend:?} strategy={strategy:?} cutoff={cutoff:?} grouped_regex_prefilter={grouped_regex_prefilter} compile={:.3}s)",

@@ -65,21 +65,18 @@ fn load_ruleset(path: &str) -> Result<RuleSet, String> {
 }
 
 fn load_ruleset_with_grouped_regex(path: &str) -> Result<RuleSet, String> {
-    let config = Config {
-        grouped_regex_prefilter: true,
-        ..Config::default()
-    };
+    let config = Config::default();
     let src = std::fs::read_to_string(path).map_err(|e| format!("reading rules '{path}': {e}"))?;
     if path.ends_with(".yar") || path.ends_with(".yara") {
-        return RuleSet::from_yara_with(&src, &config);
+        return RuleSet::from_yara_grouped(&src, &config);
     }
     if path.ends_with(".yml") || path.ends_with(".yaml") {
         #[cfg(feature = "sigma")]
-        return RuleSet::from_sigma_with(&src, &config);
+        return RuleSet::from_sigma_grouped(&src, &config);
         #[cfg(not(feature = "sigma"))]
         return Err("Sigma rules require a build with `--features sigma`".into());
     }
-    RuleSet::from_json_with(&src, &config).map_err(|e| e.to_string())
+    RuleSet::from_json_grouped(&src, &config).map_err(|e| e.to_string())
 }
 
 #[cfg(feature = "sigma")]

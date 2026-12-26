@@ -112,8 +112,9 @@ and install the native RE2 development package and `pkg-config` to use RE2.
 The compiled handles may be shared across scans. Keep the handle alive until
 all calls using it finish.
 
-With the `vectorscan` feature, enable `Config::grouped_regex_prefilter` when
-loading JSON, YARA, or Sigma through `RuleSet::from_*_with`, or pass
+With the `vectorscan` feature, use `RuleSet::from_json_grouped`,
+`from_yara_grouped` or `from_sigma_grouped` when
+loading JSON, YARA, or Sigma, or pass
 `argon-matrix scan --grouped-regex-prefilter <rules> <input>`. It tests eligible
 rules with weak or absent literal atoms. The existing matcher verifies
 candidates with its normal capture, count, and offset semantics. Unsupported

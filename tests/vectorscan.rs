@@ -68,14 +68,7 @@ fn grouped_regex_prefilter_prunes_but_preserves_order_and_evidence() {
          "condition":"p or q"}
     ]"#;
     let plain = RuleSet::from_json(rules).unwrap();
-    let gated = RuleSet::from_json_with(
-        rules,
-        &Config {
-            grouped_regex_prefilter: true,
-            ..Config::default()
-        },
-    )
-    .unwrap();
+    let gated = RuleSet::from_json_grouped(rules, &Config::default()).unwrap();
     let mut profile = gated.profile();
     let mut scratch = ScanScratch::default();
     for doc in [
@@ -126,12 +119,9 @@ fn grouped_regex_prefilter_keeps_rules_with_unsupported_or_absence_branches() {
                     "q":{"buffer":"kind","exists":true}},
          "condition":"q and not p"}
     ]"#;
-    let config = Config {
-        grouped_regex_prefilter: true,
-        ..Config::default()
-    };
+    let config = Config::default();
     let doc = Document::from_json(&serde_json::json!({"message": "foobar", "kind": "event"}));
-    let gated = RuleSet::from_json_with(rules, &config).unwrap();
+    let gated = RuleSet::from_json_grouped(rules, &config).unwrap();
     let ids: Vec<_> = gated.scan(&doc).into_iter().map(|d| d.rule_id).collect();
     assert_eq!(ids, ["or", "absent"]);
 }
@@ -147,12 +137,9 @@ fn grouped_regex_prefilter_leaves_captures_and_offset_checks_to_exact_matching()
         "strings":{"p":{"buffer":"*","re":"[A-Z]{3}[0-9]{4}","engine":"pcre2"}},
         "condition":"p"}
     ]"#;
-    let config = Config {
-        grouped_regex_prefilter: true,
-        ..Config::default()
-    };
+    let config = Config::default();
     let plain = RuleSet::from_json(rules).unwrap();
-    let gated = RuleSet::from_json_with(rules, &config).unwrap();
+    let gated = RuleSet::from_json_grouped(rules, &config).unwrap();
     let mut profile = gated.profile();
     let mut scratch = gated.scratch();
     for (input, ids) in [
@@ -202,10 +189,7 @@ fn grouped_regex_prefilter_respects_external_regex_builder_options() {
     };
     let doc = Document::from_bytes("message", b"abc".to_vec());
     let expected = RuleSet::compile(rules.clone()).unwrap().scan(&doc);
-    let config = Config {
-        grouped_regex_prefilter: true,
-        ..Config::default()
-    };
+    let config = Config::default();
     let actual = RuleSet::compile_with(rules, &config).unwrap().scan(&doc);
     assert_eq!(expected.len(), 1);
     assert_eq!(
@@ -219,28 +203,29 @@ fn grouped_regex_prefilter_leaves_ambiguous_pcre_quantifiers_to_pcre2() {
     let rules = r#"[{"id":"braces","name":"braces","category":"test","severity":1,
         "strings":{"p":{"buffer":"*","re":"a{ 2 }","engine":"pcre2"}},
         "condition":"p"}]"#;
-    let doc = Document::from_bytes("message", b"a{ 2 }".to_vec());
     let plain = RuleSet::from_json(rules).unwrap();
-    let gated = RuleSet::from_json_with(
-        rules,
-        &Config {
-            grouped_regex_prefilter: true,
-            ..Config::default()
-        },
-    )
-    .unwrap();
-    assert_eq!(plain.scan(&doc).len(), 1);
-    assert_eq!(gated.scan(&doc).len(), 1);
+    let gated = RuleSet::from_json_grouped(rules, &Config::default()).unwrap();
+    // PCRE2 versions differ on whitespace inside quantifiers. Both the
+    // literal spelling and the repeated form must follow the linked engine.
+    let mut hits = 0;
+    for input in ["a{ 2 }", "aa", "miss"] {
+        let doc = Document::from_bytes("message", input.as_bytes().to_vec());
+        let expected = plain.scan(&doc);
+        hits += expected.len();
+        assert_eq!(
+            serde_json::to_value(gated.scan(&doc)).unwrap(),
+            serde_json::to_value(expected).unwrap(),
+            "{input}"
+        );
+    }
+    assert_eq!(hits, 1);
 }
 
 #[test]
 fn yara_source_constructor_can_group_unanchored_regexes() {
     let rules = r#"rule digits { strings: $x = /[A-D][0-9]{5}/ condition: $x }"#;
-    let config = Config {
-        grouped_regex_prefilter: true,
-        ..Config::default()
-    };
-    let gated = RuleSet::from_yara_with(rules, &config).unwrap();
+    let config = Config::default();
+    let gated = RuleSet::from_yara_grouped(rules, &config).unwrap();
     let mut scratch = gated.scratch();
     let mut profile = gated.profile();
     let hit = Document::from_bytes("file.data", b"A12345".to_vec());
@@ -253,4 +238,14 @@ fn yara_source_constructor_can_group_unanchored_regexes() {
         .scan_profiled(&miss, &mut scratch, &mut profile)
         .is_empty());
     assert_eq!(profile.rows(&gated)[0].candidates, 1);
+}
+
+#[test]
+fn grouped_wide_regex_keeps_utf16le_matches() {
+    let rules = r#"rule w { strings: $x = /[A-D][0-9]{5}/ wide condition: $x }"#;
+    let input = Document::from_bytes("file.data", b"A\x001\x002\x003\x004\x005\x00".to_vec());
+    let plain = RuleSet::from_yara_with(rules, &Config::default()).unwrap();
+    let gated = RuleSet::from_yara_grouped(rules, &Config::default()).unwrap();
+    assert_eq!(plain.scan(&input).len(), 1);
+    assert_eq!(gated.scan(&input).len(), 1);
 }
