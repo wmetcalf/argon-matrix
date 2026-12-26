@@ -11,7 +11,7 @@
 
 use std::process::ExitCode;
 
-use argon_matrix::{Document, RuleSet};
+use argon_matrix::{Config, Document, RuleSet};
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
@@ -38,7 +38,7 @@ fn main() -> ExitCode {
 fn usage(bin: &str) {
     eprintln!(
         "usage:\n  \
-         {bin} scan    <rules> <input>\n  \
+         {bin} scan    [--grouped-regex-prefilter] <rules> <input>\n  \
          {bin} explain <rules> <rule_id> <input>\n  \
          {bin} test    <rules.json>\n  \
          {bin} check   <rules>\n  \
@@ -62,6 +62,21 @@ fn load_rules(path: &str) -> Result<Vec<argon_matrix::rule::Rule>, String> {
 /// Load + compile a ruleset.
 fn load_ruleset(path: &str) -> Result<RuleSet, String> {
     RuleSet::compile(load_rules(path)?).map_err(|e| e.to_string())
+}
+
+fn load_ruleset_with_grouped_regex(path: &str) -> Result<RuleSet, String> {
+    let config = Config::default();
+    let src = std::fs::read_to_string(path).map_err(|e| format!("reading rules '{path}': {e}"))?;
+    if path.ends_with(".yar") || path.ends_with(".yara") {
+        return RuleSet::from_yara_grouped(&src, &config);
+    }
+    if path.ends_with(".yml") || path.ends_with(".yaml") {
+        #[cfg(feature = "sigma")]
+        return RuleSet::from_sigma_grouped(&src, &config);
+        #[cfg(not(feature = "sigma"))]
+        return Err("Sigma rules require a build with `--features sigma`".into());
+    }
+    RuleSet::from_json_grouped(&src, &config).map_err(|e| e.to_string())
 }
 
 #[cfg(feature = "sigma")]
@@ -94,11 +109,18 @@ fn fail(e: impl std::fmt::Display) -> ExitCode {
 }
 
 fn cmd_scan(a: &[String]) -> ExitCode {
+    let grouped_regex_prefilter = a.first().is_some_and(|x| x == "--grouped-regex-prefilter");
+    let a = if grouped_regex_prefilter { &a[1..] } else { a };
     let (Some(rules), Some(input)) = (a.first(), a.get(1)) else {
-        eprintln!("usage: argon-matrix scan <rules> <input>");
+        eprintln!("usage: argon-matrix scan [--grouped-regex-prefilter] <rules> <input>");
         return ExitCode::from(2);
     };
-    let rs = match load_ruleset(rules) {
+    let loaded = if grouped_regex_prefilter {
+        load_ruleset_with_grouped_regex(rules)
+    } else {
+        load_ruleset(rules)
+    };
+    let rs = match loaded {
         Ok(rs) => rs,
         Err(e) => return fail(e),
     };

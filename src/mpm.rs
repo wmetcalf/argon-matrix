@@ -62,33 +62,16 @@ impl Mpm {
             });
         }
         let kind = match backend {
-            MpmBackend::AhoCorasick => {
-                let full = aho_corasick::AhoCorasick::builder()
-                    .match_kind(aho_corasick::MatchKind::Standard)
-                    .build(atoms)
-                    .map_err(|e| format!("aho-corasick MPM build failed: {e}"))?;
-                // Gate and Windowed both need the SIMD-prefiltered LeftmostFirst
-                // automaton; Full runs the overlapping enumerator unconditionally.
-                let seed = match strategy {
-                    MpmStrategy::Full => None,
-                    MpmStrategy::Gate | MpmStrategy::Windowed => Some(
-                        aho_corasick::AhoCorasick::builder()
-                            .match_kind(aho_corasick::MatchKind::LeftmostFirst)
-                            .build(atoms)
-                            .map_err(|e| format!("aho-corasick seed build failed: {e}"))?,
-                    ),
-                };
-                let max_atom_len = atoms.iter().map(Vec::len).max().unwrap_or(0);
-                MpmKind::Aho(AhoMpm {
-                    full,
-                    seed,
-                    strategy,
-                    max_atom_len,
-                })
-            }
-            // Vectorscan has its own SIMD prefilter (Teddy/FDR), so it never needs
-            // an aho seed/gate — that would be a redundant double-scan.
-            MpmBackend::Vectorscan => build_vectorscan(atoms)?,
+            MpmBackend::AhoCorasick => MpmKind::Aho(AhoMpm::build(atoms, strategy)?),
+            // Use the portable backend when the native compiler rejects a
+            // particular table, such as atoms above its expression size limit.
+            MpmBackend::Vectorscan => match build_vectorscan(atoms) {
+                Ok(kind) => kind,
+                Err(_) if cfg!(feature = "vectorscan") => {
+                    MpmKind::Aho(AhoMpm::build(atoms, strategy)?)
+                }
+                Err(error) => return Err(error),
+            },
         };
         Ok(Mpm { kind })
     }
@@ -114,51 +97,22 @@ impl Mpm {
                 database,
                 atom_count,
             } => {
-                if buffers.is_empty() {
-                    return;
-                }
-                with_candidate_fallback(*atom_count, hit, |hit| {
-                    let mut scanner = database.create_scanner().map_err(|_| ())?;
-                    for buf in buffers {
-                        // The native block API takes a 32-bit input length.
-                        if u32::try_from(buf.len()).is_err() {
-                            return Err(());
-                        }
-                        let result = scanner
-                            .scan(buf, |id, _from, _to, _flags| {
-                                if hit(id as usize) {
-                                    vectorscan_rs::Scan::Continue
-                                } else {
-                                    vectorscan_rs::Scan::Terminate
-                                }
-                            })
-                            .map_err(|_| ())?;
-                        if matches!(result, vectorscan_rs::Scan::Terminate) {
-                            break;
-                        }
-                    }
-                    Ok(())
+                scan_or_admit_all(*atom_count, hit, |hit| {
+                    try_vectorscan(database, buffers, hit)
                 });
             }
         }
     }
 }
 
-/// If the prefilter could not scan the input, admit every atom for exact
-/// verification. A caller-requested early stop needs no fallback.
-#[cfg(any(feature = "vectorscan", test))]
-fn with_candidate_fallback(
+#[cfg(feature = "vectorscan")]
+fn scan_or_admit_all(
     atom_count: usize,
     hit: &mut dyn FnMut(usize) -> bool,
-    scan: impl FnOnce(&mut dyn FnMut(usize) -> bool) -> Result<(), ()>,
+    scan: impl FnOnce(&mut dyn FnMut(usize) -> bool) -> bool,
 ) {
-    let mut stopped = false;
-    let result = scan(&mut |id| {
-        let more = hit(id);
-        stopped |= !more;
-        more
-    });
-    if result.is_err() && !stopped {
+    if !scan(hit) {
+        // Any atom may have been present in the unprocessed input.
         for id in 0..atom_count {
             if !hit(id) {
                 break;
@@ -167,7 +121,60 @@ fn with_candidate_fallback(
     }
 }
 
+#[cfg(feature = "vectorscan")]
+pub(crate) fn try_vectorscan(
+    database: &vectorscan_rs::BlockDatabase,
+    buffers: &[&[u8]],
+    hit: &mut dyn FnMut(usize) -> bool,
+) -> bool {
+    use vectorscan_rs::Scan;
+    let Ok(mut scanner) = database.create_scanner() else {
+        return false;
+    };
+    for buf in buffers {
+        // The block scanner would silently truncate a length larger than u32.
+        if u32::try_from(buf.len()).is_err() {
+            return false;
+        }
+        match scanner.scan(buf, |id, _, _, _| {
+            if hit(id as usize) {
+                Scan::Continue
+            } else {
+                Scan::Terminate
+            }
+        }) {
+            Ok(Scan::Continue) => {}
+            Ok(Scan::Terminate) => return true,
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
 impl AhoMpm {
+    fn build(atoms: &[Vec<u8>], strategy: MpmStrategy) -> Result<Self, String> {
+        let full = aho_corasick::AhoCorasick::builder()
+            .match_kind(aho_corasick::MatchKind::Standard)
+            .build(atoms)
+            .map_err(|e| format!("aho-corasick MPM build failed: {e}"))?;
+        // Gate and Windowed need the SIMD-prefiltered LeftmostFirst automaton.
+        let seed = match strategy {
+            MpmStrategy::Full => None,
+            MpmStrategy::Gate | MpmStrategy::Windowed => Some(
+                aho_corasick::AhoCorasick::builder()
+                    .match_kind(aho_corasick::MatchKind::LeftmostFirst)
+                    .build(atoms)
+                    .map_err(|e| format!("aho-corasick seed build failed: {e}"))?,
+            ),
+        };
+        Ok(Self {
+            full,
+            seed,
+            strategy,
+            max_atom_len: atoms.iter().map(Vec::len).max().unwrap_or(0),
+        })
+    }
+
     /// Enumerate atom occurrences in `buf` per the strategy, invoking `hit`.
     /// Returns `false` if `hit` asked to stop (so the caller halts across the
     /// remaining buffers). Every strategy is sound: it reports a superset of the
@@ -250,19 +257,19 @@ impl AhoMpm {
 #[cfg(feature = "vectorscan")]
 fn build_vectorscan(atoms: &[Vec<u8>]) -> Result<MpmKind, String> {
     use vectorscan_rs::{BlockDatabase, Flag, Pattern};
-    // Vectorscan patterns are regexes, so escape each literal atom. SINGLEMATCH
-    // makes each pattern report at most once (we only need candidacy). The atom's
-    // index is its pattern id, matching the aho-corasick backend's semantics.
+    u32::try_from(atoms.len()).map_err(|_| "too many Vectorscan atoms".to_string())?;
+    // Preserve compact ASCII and encode binary bytes as regex literals.
     let patterns: Vec<Pattern> = atoms
         .iter()
         .enumerate()
         .map(|(i, a)| Pattern::new(regex_escape_bytes(a), Flag::SINGLEMATCH, Some(i as u32)))
         .collect();
     BlockDatabase::new(patterns)
-        .map(|database| MpmKind::Vectorscan { database, atom_count: atoms.len() })
-        .map_err(|e| {
-            format!("vectorscan MPM build failed (e.g. an atom with a NUL byte is unsupported — use the default aho-corasick backend): {e:?}")
+        .map(|database| MpmKind::Vectorscan {
+            database,
+            atom_count: atoms.len(),
         })
+        .map_err(|e| format!("vectorscan MPM build failed: {e:?}"))
 }
 
 #[cfg(not(feature = "vectorscan"))]
@@ -273,31 +280,24 @@ fn build_vectorscan(_atoms: &[Vec<u8>]) -> Result<MpmKind, String> {
     )
 }
 
-/// Escape regex metacharacters so a literal atom matches literally in Vectorscan.
 #[cfg(feature = "vectorscan")]
 fn regex_escape_bytes(atom: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(atom.len() + 4);
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = Vec::with_capacity(atom.len());
     for &b in atom {
-        if matches!(
-            b,
-            b'\\'
-                | b'^'
-                | b'$'
-                | b'.'
-                | b'|'
-                | b'?'
-                | b'*'
-                | b'+'
-                | b'('
-                | b')'
-                | b'['
-                | b']'
-                | b'{'
-                | b'}'
-        ) {
-            out.push(b'\\');
+        if b == 0 || !b.is_ascii() {
+            out.extend_from_slice(&[
+                b'\\',
+                b'x',
+                HEX[usize::from(b >> 4)],
+                HEX[usize::from(b & 15)],
+            ]);
+        } else {
+            if br"\^$.|?*+()[]{}".contains(&b) {
+                out.push(b'\\');
+            }
+            out.push(b);
         }
-        out.push(b);
     }
     out
 }
@@ -307,35 +307,77 @@ mod tests {
     use super::*;
     use std::collections::BTreeSet;
 
+    #[cfg(feature = "vectorscan")]
     #[test]
-    fn backend_failure_admits_all_atoms_unless_the_caller_stopped() {
-        let mut hits = BTreeSet::new();
-        with_candidate_fallback(
+    fn vectorscan_admits_binary_atoms_including_nul() {
+        let atoms = [b"\0\xff+".to_vec(), b"\0\xfe+".to_vec()];
+        let mpm = Mpm::build(&atoms, MpmBackend::Vectorscan, MpmStrategy::Full).unwrap();
+        let mut matches = Vec::new();
+        mpm.scan_buffers(&[b"prefix\0\xff+suffix"], &mut |id| {
+            matches.push(id);
+            true
+        });
+        assert_eq!(matches, [0]);
+    }
+
+    #[cfg(feature = "vectorscan")]
+    #[test]
+    fn vectorscan_handles_long_ascii_atoms_without_expanding_every_byte() {
+        let atom = vec![b'a'; 4_001];
+        let mpm = Mpm::build(&[atom.clone()], MpmBackend::Vectorscan, MpmStrategy::Full).unwrap();
+        assert!(matches!(mpm.kind, MpmKind::Vectorscan { .. }));
+        let mut hits = Vec::new();
+        mpm.scan_buffers(&[&atom], &mut |id| {
+            hits.push(id);
+            true
+        });
+        assert_eq!(hits, [0]);
+    }
+
+    #[cfg(feature = "vectorscan")]
+    #[test]
+    fn native_compile_limit_uses_aho_corasick() {
+        let atom = vec![b'z'; 16_001];
+        let mpm = Mpm::build(&[atom.clone()], MpmBackend::Vectorscan, MpmStrategy::Full).unwrap();
+        assert!(matches!(mpm.kind, MpmKind::Aho(_)));
+        let mut hits = Vec::new();
+        mpm.scan_buffers(&[&atom], &mut |id| {
+            hits.push(id);
+            true
+        });
+        assert_eq!(hits, [0]);
+    }
+
+    #[cfg(feature = "vectorscan")]
+    #[test]
+    fn failed_native_prefilter_admits_all_atoms() {
+        let mut matches = BTreeSet::new();
+        scan_or_admit_all(
             3,
             &mut |id| {
-                hits.insert(id);
+                matches.insert(id);
                 true
             },
             |hit| {
                 hit(1);
-                Err(())
+                false
             },
         );
-        assert_eq!(hits, BTreeSet::from([0, 1, 2]));
+        assert_eq!(matches, BTreeSet::from([0, 1, 2]));
 
-        let mut hits = Vec::new();
-        with_candidate_fallback(
+        let mut stopped = Vec::new();
+        scan_or_admit_all(
             3,
             &mut |id| {
-                hits.push(id);
+                stopped.push(id);
                 false
             },
             |hit| {
                 assert!(!hit(1));
-                Err(())
+                true // try_vectorscan treats caller termination as success.
             },
         );
-        assert_eq!(hits, [1]);
+        assert_eq!(stopped, [1]);
     }
 
     /// The full set of pattern ids reported as candidates by `strategy` over one

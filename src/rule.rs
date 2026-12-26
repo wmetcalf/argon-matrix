@@ -1460,6 +1460,54 @@ impl Rule {
         Some(RuleAnchors { atoms, hashes })
     }
 
+    /// Each disjunct must require at least one supported regex on an original
+    /// buffer. Passing any one prefilter is sufficient for exact rule evaluation.
+    #[cfg(feature = "vectorscan")]
+    pub(crate) fn regex_gate_anchors(&self) -> Option<Vec<(Option<String>, String)>> {
+        use crate::matcher::RegexEngine;
+        use crate::regex_gate::canonical_regex;
+
+        let clauses = to_dnf(&self.condition, false)?;
+        if clauses.is_empty() {
+            return None;
+        }
+        let has_derived_buffers = self
+            .predicates
+            .iter()
+            .any(|p| !p.matcher.produced_captures().is_empty());
+        let projected_captures = self.projected_captures();
+        let anchor = |predicate: &Predicate| {
+            if !Self::can_anchor(predicate, &projected_captures) {
+                return None;
+            }
+            let buffer = match &predicate.selector {
+                Selector::Name(name) if !name.starts_with("cap:") => Some(name),
+                Selector::Any | Selector::Path(_) if !has_derived_buffers => None,
+                _ => return None,
+            };
+            let Matcher::Regex { engine, .. } = &predicate.matcher else {
+                return None;
+            };
+            let expression = match engine {
+                RegexEngine::Linear(re) => canonical_regex(re.as_str(), false),
+                #[cfg(not(no_pcre2))]
+                RegexEngine::Pcre(re) => canonical_regex(re.as_str(), true),
+                RegexEngine::Fancy(_) => None,
+            }?;
+            Some((buffer.cloned(), expression))
+        };
+        clauses
+            .iter()
+            .map(|clause| {
+                clause
+                    .iter()
+                    .filter(|(_, positive)| *positive)
+                    .flat_map(|(name, _)| self.anchor_predicates(name))
+                    .find_map(anchor)
+            })
+            .collect()
+    }
+
     /// Field-aware prefilter IR for compiling this rule into an external-store
     /// candidate query (see [`RulePrefilterIr`]). Same DNF walk and Some/None
     /// soundness gate as [`prefilter_anchors`](Self::prefilter_anchors) — a clause
