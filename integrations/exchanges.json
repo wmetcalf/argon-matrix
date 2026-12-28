@@ -1,0 +1,347 @@
+{
+  "log": {
+    "entries": [
+      {
+        "request": {
+          "url": "https://example.test/",
+          "method": "POST",
+          "headers": [],
+          "bodySize": 0,
+          "postData": {
+            "text": ""
+          }
+        },
+        "response": {
+          "status": 204,
+          "headers": [],
+          "content": {
+            "size": 0,
+            "text": ""
+          }
+        },
+        "_expected": {
+          "request": [],
+          "response": []
+        }
+      },
+      {
+        "request": {
+          "url": "https://example.test/argon-path-marker",
+          "method": "POST",
+          "headers": [],
+          "bodySize": 0,
+          "postData": {
+            "text": ""
+          }
+        },
+        "response": {
+          "status": 204,
+          "headers": [],
+          "content": {
+            "size": 0,
+            "text": ""
+          }
+        },
+        "_expected": {
+          "request": [
+            "deny.path"
+          ],
+          "response": null
+        }
+      },
+      {
+        "request": {
+          "url": "https://example.test/?a=argon-query-marker",
+          "method": "POST",
+          "headers": [],
+          "bodySize": 0,
+          "postData": {
+            "text": ""
+          }
+        },
+        "response": {
+          "status": 204,
+          "headers": [],
+          "content": {
+            "size": 0,
+            "text": ""
+          }
+        },
+        "_expected": {
+          "request": [
+            "deny.query"
+          ],
+          "response": null
+        }
+      },
+      {
+        "request": {
+          "url": "https://example.test/",
+          "method": "POST",
+          "headers": [
+            {
+              "name": "X-Inspect",
+              "value": "argon-header-marker"
+            }
+          ],
+          "bodySize": 0,
+          "postData": {
+            "text": ""
+          }
+        },
+        "response": {
+          "status": 204,
+          "headers": [],
+          "content": {
+            "size": 0,
+            "text": ""
+          }
+        },
+        "_expected": {
+          "request": [
+            "deny.header"
+          ],
+          "response": null
+        }
+      },
+      {
+        "request": {
+          "url": "https://example.test/echo",
+          "method": "POST",
+          "headers": [],
+          "bodySize": 17,
+          "postData": {
+            "text": "ARGON_BODY_MARKER"
+          }
+        },
+        "response": {
+          "status": 204,
+          "headers": [],
+          "content": {
+            "size": 0,
+            "text": ""
+          }
+        },
+        "_expected": {
+          "request": [
+            "deny.post"
+          ],
+          "response": null
+        }
+      },
+      {
+        "request": {
+          "url": "https://example.test/review-only",
+          "method": "POST",
+          "headers": [],
+          "bodySize": 0,
+          "postData": {
+            "text": ""
+          }
+        },
+        "response": {
+          "status": 204,
+          "headers": [],
+          "content": {
+            "size": 0,
+            "text": ""
+          }
+        },
+        "_expected": {
+          "request": [
+            "observe.review"
+          ],
+          "response": []
+        }
+      },
+      {
+        "request": {
+          "url": "https://example.test/unrelated",
+          "method": "POST",
+          "headers": [],
+          "bodySize": 0,
+          "postData": {
+            "text": ""
+          }
+        },
+        "response": {
+          "status": 200,
+          "headers": [],
+          "content": {
+            "size": 12,
+            "text": "CROSS_MARKER"
+          }
+        },
+        "_expected": {
+          "request": [],
+          "response": []
+        }
+      },
+      {
+        "request": {
+          "url": "https://example.test/review",
+          "method": "POST",
+          "headers": [],
+          "bodySize": 0,
+          "postData": {
+            "text": ""
+          }
+        },
+        "response": {
+          "status": 200,
+          "headers": [],
+          "content": {
+            "size": 12,
+            "text": "CROSS_MARKER"
+          }
+        },
+        "_expected": {
+          "request": [
+            "observe.review"
+          ],
+          "response": [
+            "deny.transaction"
+          ]
+        }
+      },
+      {
+        "request": {
+          "url": "https://example.test/response",
+          "method": "POST",
+          "headers": [],
+          "bodySize": 0,
+          "postData": {
+            "text": ""
+          }
+        },
+        "response": {
+          "status": 200,
+          "headers": [],
+          "content": {
+            "size": 21,
+            "text": "ARGON_RESPONSE_MARKER"
+          }
+        },
+        "_expected": {
+          "request": [],
+          "response": [
+            "deny.body"
+          ]
+        }
+      },
+      {
+        "request": {
+          "url": "https://example.test/response-header",
+          "method": "POST",
+          "headers": [],
+          "bodySize": 0,
+          "postData": {
+            "text": ""
+          }
+        },
+        "response": {
+          "status": 204,
+          "headers": [
+            {
+              "name": "X-Example",
+              "value": "ARGON_HEADER_MARKER"
+            }
+          ],
+          "content": {
+            "size": 0,
+            "text": ""
+          }
+        },
+        "_expected": {
+          "request": [],
+          "response": [
+            "deny.response-header"
+          ]
+        }
+      },
+      {
+        "request": {
+          "url": "https://example.test/begin",
+          "method": "POST",
+          "headers": [],
+          "bodySize": 0,
+          "postData": {
+            "text": ""
+          }
+        },
+        "response": {
+          "status": 204,
+          "headers": [],
+          "content": {
+            "size": 0,
+            "text": ""
+          }
+        },
+        "_expected": {
+          "request": [
+            "remember.first"
+          ],
+          "response": []
+        }
+      },
+      {
+        "request": {
+          "url": "https://example.test/receipt",
+          "method": "POST",
+          "headers": [],
+          "bodySize": 0,
+          "postData": {
+            "text": ""
+          }
+        },
+        "response": {
+          "status": 200,
+          "headers": [],
+          "content": {
+            "size": 13,
+            "text": "ARGON_RECEIPT"
+          }
+        },
+        "_expected": {
+          "request": [],
+          "response": [
+            "remember.receipt"
+          ]
+        }
+      },
+      {
+        "request": {
+          "url": "https://example.test/argon-path-mark%65r?arg=argon-query-marker",
+          "method": "POST",
+          "headers": [
+            {
+              "name": "X-Inspect",
+              "value": "argon-header-marker"
+            }
+          ],
+          "bodySize": 17,
+          "postData": {
+            "text": "ARGON_BODY_MARKER"
+          }
+        },
+        "response": {
+          "status": 204,
+          "headers": [],
+          "content": {
+            "size": 0,
+            "text": ""
+          }
+        },
+        "_expected": {
+          "request": [
+            "deny.path",
+            "deny.query",
+            "deny.header",
+            "deny.post"
+          ],
+          "response": null
+        }
+      }
+    ]
+  }
+}

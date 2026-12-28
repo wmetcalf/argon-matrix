@@ -21,6 +21,8 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub mod attack;
 pub mod config;
 pub mod contract;
+#[cfg(feature="http-contract")]
+pub mod http_contract;
 pub mod correlation;
 pub mod dsl;
 pub mod enrich;

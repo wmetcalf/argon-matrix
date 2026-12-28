@@ -1,0 +1,12 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "argon-http-client"
+version = "0.1.0"
+requires-python = ">=3.9"
+description = "Batch client for the Argon Matrix HTTP CLI"
+
+[tool.setuptools]
+py-modules = ["argon_http"]

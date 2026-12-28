@@ -247,3 +247,7 @@ corpus/campaign scope; and validating `pg-live` against a argon-matrix-shaped co
 ## License
 
 [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE).
+
+## HTTP matching
+
+See the [optional HTTP contract](docs/http-contract.md) for live adapters, HAR replay, flat catalog rows and the 3proxy request-line example.
