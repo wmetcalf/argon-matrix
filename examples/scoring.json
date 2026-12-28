@@ -1,0 +1,20 @@
+{
+  "rules": [
+    {
+      "id": "inventory",
+      "severity": 15,
+      "confidence": 0.5,
+      "strings": {"s": {"buffer": "event", "content": "inventory"}},
+      "condition": "s"
+    }
+  ],
+  "score_overrides": [
+    {
+      "id": "routine-inventory",
+      "rule_id": "inventory",
+      "when": {"package": "maintenance"},
+      "evidence": [{"path": "event"}],
+      "action": {"type": "cap_score", "value": 0.125}
+    }
+  ]
+}

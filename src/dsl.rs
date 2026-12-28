@@ -621,14 +621,62 @@ pub fn parse_ruleset(json: &str) -> Result<Vec<Rule>, DslError> {
 /// defaults + per-engine knobs like the PCRE2 JIT stack size). Accepts the same
 /// bare-array or `{ "$schema"?, "rules" }` wrapper forms as [`parse_ruleset`].
 pub fn parse_ruleset_with(json: &str, config: &Config) -> Result<Vec<Rule>, DslError> {
-    let defs = deserialize_ruleset(json)?;
-    defs.into_iter().map(|d| compile_rule(d, config)).collect()
+    let (rules, scoring) = parse_bundle(json, config)?;
+    if !scoring.is_empty() {
+        return Err(DslError::Validate(
+            "score_overrides requires RuleSet::from_json_with".into(),
+        ));
+    }
+    Ok(rules)
+}
+
+pub(crate) fn parse_bundle(
+    json: &str,
+    config: &Config,
+) -> Result<(Vec<Rule>, crate::scoring::Policy), DslError> {
+    let value = match crate::strict_json::parse(json) {
+        Ok(value) => value,
+        Err(error) => {
+            let legacy: serde_json::Value = serde_json::from_str(json)?;
+            if legacy.get("score_overrides").is_some() || legacy.get("score_batch_mode").is_some() {
+                return Err(error.into());
+            }
+            legacy
+        }
+    };
+    let mut scoring = crate::scoring::Policy::default();
+
+    if let Some(raw) = value.get("score_overrides") {
+        scoring = crate::scoring::Policy::compile(raw.clone()).map_err(DslError::Validate)?;
+    }
+    if let Some(mode) = value.get("score_batch_mode") {
+        scoring.require_all = match mode.as_str() {
+            Some("independent") => false,
+            Some("require_all") if !scoring.is_empty() => true,
+            _ => {
+                return Err(DslError::Validate(
+                    "invalid score_batch_mode or missing overrides".into(),
+                ))
+            }
+        };
+    }
+    let defs: Vec<RuleDef> = deserialize_value(value)?;
+    let rules = defs
+        .into_iter()
+        .map(|d| compile_rule(d, config))
+        .collect::<Result<_, _>>()?;
+    Ok((rules, scoring))
 }
 
 pub(crate) fn deserialize_ruleset<T: serde::de::DeserializeOwned>(
     json: &str,
 ) -> Result<Vec<T>, DslError> {
-    let value: serde_json::Value = serde_json::from_str(json)?;
+    deserialize_value(serde_json::from_str(json)?)
+}
+
+fn deserialize_value<T: serde::de::DeserializeOwned>(
+    value: serde_json::Value,
+) -> Result<Vec<T>, DslError> {
     let rules = match value {
         serde_json::Value::Array(_) => value,
         serde_json::Value::Object(mut map) => map.remove("rules").ok_or_else(|| {

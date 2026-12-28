@@ -53,6 +53,10 @@ char *argon_matrix_scan_bytes(const ArgonMatrixRuleSet *handle, const char *name
  * allocated Detections-JSON string (free with argon_matrix_string_free) or NULL on error.
  */
 char *argon_matrix_scan_json(const ArgonMatrixRuleSet *handle, const char *doc_json);
+/* Score a JSON array of external findings in input order. Returns a JSON array
+ * of decisions or NULL on error. Free with argon_matrix_string_free. */
+char *argon_matrix_score_json(const ArgonMatrixRuleSet *handle, const char *findings);
+
 
 /* Create a correlation state store. Negative ttl or max_keys disables that
  * bound. Release the returned store with argon_matrix_state_free. */

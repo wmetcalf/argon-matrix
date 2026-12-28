@@ -24,6 +24,9 @@ found this combination doesn't exist in any single shipping engine).
   [`rosetta-squint-hash`](https://crates.io/crates/rosetta-squint-hash)
   (byte-exact with the phash/colorhash upstream engines emit).
 - **Quantifiers**: `any` / `all` / `none` / `count>=N`, all short-circuiting.
+- **[Optional scoring overrides](docs/score-overrides.md)** for native matches
+  and external findings. Keep the evidence and report fractional discounts
+  separately with `RuleSet::scan_scored` or `RuleSet::score_findings`.
 - **Boolean conditions** with a real expression parser (`and`/`or`/`not`/parens),
   plus `N of (...)` and the YARA positional/count operators — occurrence count
   `#a <op> N`, match offset `@a[i] <op> N`, match length `!a[i] <op> N`,

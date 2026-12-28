@@ -48,6 +48,7 @@ compile_error!(
 );
 pub mod rule;
 pub mod scanner;
+pub mod scoring;
 #[cfg(feature = "sigma")]
 pub mod sigma;
 pub mod state;
@@ -60,6 +61,7 @@ pub mod store;
     feature = "sqlite-live"
 ))]
 pub mod store_live;
+mod strict_json;
 pub mod testkit;
 pub mod tlsh;
 mod widen;

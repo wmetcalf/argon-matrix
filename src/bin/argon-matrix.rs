@@ -61,6 +61,14 @@ fn load_rules(path: &str) -> Result<Vec<argon_matrix::rule::Rule>, String> {
 
 /// Load + compile a ruleset.
 fn load_ruleset(path: &str) -> Result<RuleSet, String> {
+    if ![".yar", ".yara", ".yml", ".yaml"]
+        .iter()
+        .any(|ext| path.ends_with(ext))
+    {
+        let src =
+            std::fs::read_to_string(path).map_err(|e| format!("reading rules '{path}': {e}"))?;
+        return RuleSet::from_json(&src).map_err(|e| e.to_string());
+    }
     RuleSet::compile(load_rules(path)?).map_err(|e| e.to_string())
 }
 
@@ -73,12 +81,11 @@ fn import_sigma(_src: &str) -> Result<Vec<argon_matrix::rule::Rule>, String> {
     Err("Sigma rules require a build with `--features sigma`".into())
 }
 
-fn load_doc(path: &str) -> Result<Document, String> {
+fn load_doc(rs: &RuleSet, path: &str) -> Result<Document, String> {
     if path.ends_with(".json") {
         let s = std::fs::read_to_string(path).map_err(|e| format!("reading '{path}': {e}"))?;
-        let v: serde_json::Value =
-            serde_json::from_str(&s).map_err(|e| format!("parsing input JSON '{path}': {e}"))?;
-        Ok(Document::from_json(&v))
+        rs.parse_input_json(&s)
+            .map_err(|e| format!("parsing input JSON '{path}': {e}"))
     } else {
         let bytes = std::fs::read(path).map_err(|e| format!("reading '{path}': {e}"))?;
         Ok(Document::from_bytes(
@@ -102,11 +109,11 @@ fn cmd_scan(a: &[String]) -> ExitCode {
         Ok(rs) => rs,
         Err(e) => return fail(e),
     };
-    let doc = match load_doc(input) {
+    let doc = match load_doc(&rs, input) {
         Ok(d) => d,
         Err(e) => return fail(e),
     };
-    let detections = rs.scan(&doc);
+    let detections = rs.scan_scored(&doc);
     println!("{}", serde_json::to_string_pretty(&detections).unwrap());
     eprintln!(
         "scanned {} rules over {} nodes -> {} detection(s)",
@@ -126,7 +133,7 @@ fn cmd_explain(a: &[String]) -> ExitCode {
         Ok(rs) => rs,
         Err(e) => return fail(e),
     };
-    let doc = match load_doc(input) {
+    let doc = match load_doc(&rs, input) {
         Ok(d) => d,
         Err(e) => return fail(e),
     };
@@ -201,11 +208,11 @@ fn cmd_coverage(a: &[String]) -> ExitCode {
         eprintln!("usage: argon-matrix coverage <rules>");
         return ExitCode::from(2);
     };
-    let rules = match load_rules(rules) {
+    let rules = match load_ruleset(rules) {
         Ok(r) => r,
         Err(e) => return fail(e),
     };
-    let cov = argon_matrix::attack::coverage(&rules);
+    let cov = argon_matrix::attack::coverage(rules.rules());
     if cov.is_empty() {
         println!("no ATT&CK techniques found in rule metadata");
     } else {

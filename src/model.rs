@@ -64,6 +64,10 @@ pub struct Document {
     /// than the cap and is INCOMPLETE — surfaced as data so a host can log it / record
     /// it in a Safety Label rather than silently scanning a truncated document.
     flatten_truncations: usize,
+    // Flattening does not escape separators. Never use ambiguous keys as
+    // evidence for reducing risk, even if they occur on an ancestor.
+    pub(crate) ambiguous_paths: bool,
+    pub(crate) ambiguous_input: bool,
 }
 
 /// Default cap on structured-flattening recursion depth. Bounds the call stack
@@ -129,6 +133,7 @@ impl Document {
             MAX_FLATTEN_DEPTH,
             &mut self.nodes,
             &mut self.flatten_truncations,
+            &mut self.ambiguous_paths,
         );
     }
 
@@ -210,10 +215,21 @@ impl Document {
     pub fn from_tree_with_max_depth(src: &dyn TreeSource, max_depth: usize) -> Self {
         let mut nodes = Vec::new();
         let mut truncations = 0usize;
-        walk(src, "", "", 0, max_depth, &mut nodes, &mut truncations);
+        let mut ambiguous_paths = false;
+        walk(
+            src,
+            "",
+            "",
+            0,
+            max_depth,
+            &mut nodes,
+            &mut truncations,
+            &mut ambiguous_paths,
+        );
         Document {
             nodes,
             flatten_truncations: truncations,
+            ambiguous_paths,
             ..Default::default()
         }
     }
@@ -262,6 +278,7 @@ fn walk(
     max_depth: usize,
     out: &mut Vec<Node>,
     truncations: &mut usize,
+    ambiguous: &mut bool,
 ) {
     // Depth cap: stop descending past `max_depth`. Bounds the call stack against
     // hostile deeply-nested or cyclic sources (a cycle re-enters until the cap), and
@@ -272,18 +289,37 @@ fn walk(
     }
     match v.shape() {
         Shape::Object => v.entries(&mut |k, child| {
+            *ambiguous |= k.is_empty() || k.contains(['.', '[', ']']);
             let p = if path.is_empty() {
                 k.to_string()
             } else {
                 format!("{path}.{k}")
             };
-            walk(child, &p, k, depth + 1, max_depth, out, truncations);
+            walk(
+                child,
+                &p,
+                k,
+                depth + 1,
+                max_depth,
+                out,
+                truncations,
+                ambiguous,
+            );
         }),
         Shape::Array => {
             let mut i = 0usize;
             v.items(&mut |child| {
                 let p = format!("{path}[{i}]");
-                walk(child, &p, name, depth + 1, max_depth, out, truncations);
+                walk(
+                    child,
+                    &p,
+                    name,
+                    depth + 1,
+                    max_depth,
+                    out,
+                    truncations,
+                    ambiguous,
+                );
                 i += 1;
             });
         }
