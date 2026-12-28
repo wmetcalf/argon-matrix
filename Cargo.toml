@@ -12,6 +12,8 @@ repository = "https://github.com/wmetcalf/argon-matrix"
 crate-type = ["lib", "cdylib", "staticlib"]
 
 [dependencies]
+http = { version = "1", optional = true }
+base64 = { version = "0.22", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 aho-corasick = "1"
@@ -77,6 +79,7 @@ cc = { version = "1", optional = true }
 pkg-config = { version = "0.3", optional = true }
 
 [features]
+http-contract = ["dep:http", "dep:base64"]
 default = []
 # Standalone byte-regex RE2 backend. Requires system RE2 on native targets.
 re2 = ["dep:cc", "dep:pkg-config"]
@@ -146,3 +149,8 @@ required-features = ["os-live"]
 # this only unblocks the wasm32-wasip1 PCRE2 build. See vendor/pcre2-sys/build.rs.
 [patch.crates-io]
 pcre2-sys = { path = "vendor/pcre2-sys" }
+
+[[bin]]
+name = "argon-http"
+path = "src/bin/argon-http.rs"
+required-features = ["http-contract"]

@@ -1,0 +1,18 @@
+{
+  "request": [
+    {"id":"deny.path","strings":{"a":{"buffer":"request.path","content":"argon-path-marker"}},"condition":"a"},
+    {"id":"deny.query","strings":{"a":{"buffer":"request.query","content":"argon-query-marker"}},"condition":"a"},
+    {"id":"deny.header","strings":{"a":{"buffer":"request.header.x-inspect","content":"argon-header-marker"}},"condition":"a"},
+    {"id":"deny.post","strings":{"m":{"buffer":"request.method","content":"POST"},"b":{"buffer":"request.body","content":"ARGON_BODY_MARKER"}},"condition":"m and b"},
+    {"id":"observe.review","strings":{"a":{"buffer":"request.path","content":"/review"}},"condition":"a"},
+    {"id":"remember.first","strings":{"a":{"buffer":"request.path","content":"/begin"}},"condition":"a"},
+    {"id":"deny.sequence","strings":{"a":{"buffer":"session.hit","content":"|remember.first|"},"b":{"buffer":"request.path","content":"/finish"}},"condition":"a and b"},
+    {"id":"deny.after-response","strings":{"a":{"buffer":"session.hit","content":"|remember.receipt|"},"b":{"buffer":"request.path","content":"/followup"}},"condition":"a and b"}
+  ],
+  "response": [
+    {"id":"deny.body","strings":{"a":{"buffer":"response.body","content":"ARGON_RESPONSE_MARKER"}},"condition":"a"},
+    {"id":"deny.response-header","strings":{"a":{"buffer":"response.header.x-example","content":"ARGON_HEADER_MARKER"}},"condition":"a"},
+    {"id":"deny.transaction","strings":{"a":{"buffer":"request.hit","content":"|observe.review|"},"b":{"buffer":"response.body","content":"CROSS_MARKER"},"c":{"buffer":"response.status","content":"200"}},"condition":"a and b and c"},
+    {"id":"remember.receipt","strings":{"a":{"buffer":"response.body","content":"ARGON_RECEIPT"}},"condition":"a"}
+  ]
+}
