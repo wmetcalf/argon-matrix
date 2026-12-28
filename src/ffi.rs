@@ -43,7 +43,7 @@ unsafe fn c_str<'a>(p: *const c_char) -> Option<&'a str> {
 }
 
 fn scan_to_json(rs: &RuleSet, doc: &Document) -> *mut c_char {
-    match serde_json::to_string(&rs.scan(doc)) {
+    match serde_json::to_string(&rs.scan_scored(doc)) {
         Ok(s) => to_c_string(s),
         Err(_) => ptr::null_mut(),
     }
@@ -151,11 +151,11 @@ pub unsafe extern "C" fn argon_matrix_scan_json(
             Some(s) => s,
             None => return ptr::null_mut(),
         };
-        let value: serde_json::Value = match serde_json::from_str(json) {
+        let value = match rs.parse_input_json(json) {
             Ok(v) => v,
             Err(_) => return ptr::null_mut(),
         };
-        scan_to_json(rs, &Document::from_json(&value))
+        scan_to_json(rs, &value)
     }))
     .unwrap_or(ptr::null_mut())
 }
@@ -217,11 +217,11 @@ pub unsafe extern "C" fn argon_matrix_scan_stateful_json(
             Some(s) => s,
             None => return ptr::null_mut(),
         };
-        let value: serde_json::Value = match serde_json::from_str(json) {
+        let value = match rs.parse_input_json(json) {
             Ok(v) => v,
             Err(_) => return ptr::null_mut(),
         };
-        let dets = rs.scan_stateful(&Document::from_json(&value), store);
+        let dets = rs.score_hits(&value, rs.scan_stateful(&value, store));
         match serde_json::to_string(&dets) {
             Ok(s) => to_c_string(s),
             Err(_) => ptr::null_mut(),
@@ -402,5 +402,25 @@ pub unsafe extern "C" fn argon_matrix_phash_rgba(
             Err(_) => ptr::null_mut(),
         }
     }))
+    .unwrap_or(ptr::null_mut())
+}
+
+/// Apply the compiled scoring policy to external findings.
+/// # Safety
+/// The handle must be live and findings must point to a NUL-terminated string.
+#[no_mangle]
+pub unsafe extern "C" fn argon_matrix_score_json(
+    handle: *const RuleSet,
+    findings: *const c_char,
+) -> *mut c_char {
+    catch_unwind(AssertUnwindSafe(|| {
+        let rs = unsafe { handle.as_ref() }?;
+        let input: Vec<crate::scoring::Finding> =
+            crate::scoring::Finding::parse_json(unsafe { c_str(findings) }?).ok()?;
+        let decisions = rs.score_findings(&input).ok()?;
+        Some(to_c_string(serde_json::to_string(&decisions).ok()?))
+    }))
+    .ok()
+    .flatten()
     .unwrap_or(ptr::null_mut())
 }

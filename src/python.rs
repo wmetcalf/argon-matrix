@@ -38,9 +38,14 @@ pyo3::create_exception!(
 
 /// Detections JSON for a complete scan; [`IncompleteScanError`] (carrying the partial
 /// detections and the cut count) for a truncated one — never a silent "no match".
-fn checked_json(res: Result<Vec<Detection>, IncompleteScan>) -> PyResult<String> {
+fn checked_json(
+    rs: &CoreRuleSet,
+    doc: &Document,
+    res: Result<Vec<Detection>, IncompleteScan>,
+) -> PyResult<String> {
     match res {
-        Ok(dets) => serde_json::to_string(&dets).map_err(|e| PyValueError::new_err(e.to_string())),
+        Ok(dets) => serde_json::to_string(&rs.score_hits(doc, dets))
+            .map_err(|e| PyValueError::new_err(e.to_string())),
         Err(e) => Err(incomplete_err(&e)),
     }
 }
@@ -404,16 +409,30 @@ impl PyRuleSet {
         self.inner.len()
     }
 
+    /// Score external findings without rounding. Returns ordered decisions as JSON.
+    fn score_json(&self, findings_json: &str) -> PyResult<String> {
+        let findings: Vec<crate::scoring::Finding> =
+            crate::scoring::Finding::parse_json(findings_json)
+                .map_err(|e| PyValueError::new_err(format!("invalid findings JSON: {e}")))?;
+        let decisions = self
+            .inner
+            .score_findings(&findings)
+            .map_err(PyValueError::new_err)?;
+        serde_json::to_string(&decisions).map_err(|e| PyValueError::new_err(e.to_string()))
+    }
+
     /// Scan a JSON document string; returns the detections as a JSON string.
     fn scan_json(&self, doc_json: &str) -> PyResult<String> {
-        let value: serde_json::Value = serde_json::from_str(doc_json)
+        let value = self
+            .inner
+            .parse_input_json(doc_json)
             .map_err(|e| PyValueError::new_err(format!("invalid document JSON: {e}")))?;
-        checked_json(self.inner.scan_checked(&Document::from_json(&value)))
+        checked_json(&self.inner, &value, self.inner.scan_checked(&value))
     }
 
     /// Scan a raw byte buffer; returns the detections as a JSON string.
     fn scan_bytes(&self, name: &str, data: Vec<u8>) -> PyResult<String> {
-        let dets = self.inner.scan(&Document::from_bytes(name, data));
+        let dets = self.inner.scan_scored(&Document::from_bytes(name, data));
         serde_json::to_string(&dets).map_err(|e| PyValueError::new_err(e.to_string()))
     }
 
@@ -425,7 +444,8 @@ impl PyRuleSet {
     /// Raises `IncompleteScanError` (a `ValueError`) when the object is nested deeper
     /// than the flatten depth cap: the result is then not a clean miss.
     fn scan_obj(&self, obj: &Bound<'_, PyAny>) -> PyResult<String> {
-        checked_json(self.inner.scan_checked(&Document::from_tree(obj)))
+        let doc = Document::from_tree(obj);
+        checked_json(&self.inner, &doc, self.inner.scan_checked(&doc))
     }
 
     /// Content-gated detection-as-code, two-channel: scan a JSON document and
@@ -454,9 +474,11 @@ impl PyRuleSet {
         extra: Option<&Bound<'_, PyDict>>,
         files: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<PyScanOutcome> {
-        let value: serde_json::Value = serde_json::from_str(doc_json)
+        let value = self
+            .inner
+            .parse_input_json(doc_json)
             .map_err(|e| PyValueError::new_err(format!("invalid document JSON: {e}")))?;
-        let mut doc = Document::from_json(&value);
+        let mut doc = value;
         inject_extra(&mut doc, extra)?;
         inject_files(&mut doc, files)?;
         to_py_outcome(
@@ -500,13 +522,15 @@ impl PyRuleSet {
         doc_json: &str,
         state: &Bound<'_, PyMemoryState>,
     ) -> PyResult<String> {
-        let value: serde_json::Value = serde_json::from_str(doc_json)
+        let value = self
+            .inner
+            .parse_input_json(doc_json)
             .map_err(|e| PyValueError::new_err(format!("invalid document JSON: {e}")))?;
-        let doc = Document::from_json(&value);
+        let doc = value;
         let result = self
             .inner
             .scan_stateful_checked(&doc, &mut state.borrow_mut().inner);
-        checked_json(result)
+        checked_json(&self.inner, &doc, result)
     }
 
     /// Like [`scan_stateful_json`](Self::scan_stateful_json) but over a native
@@ -520,7 +544,7 @@ impl PyRuleSet {
         let result = self
             .inner
             .scan_stateful_checked(&doc, &mut state.borrow_mut().inner);
-        checked_json(result)
+        checked_json(&self.inner, &doc, result)
     }
 
     /// Human-readable explanation of why each rule did or didn't match `doc_json`

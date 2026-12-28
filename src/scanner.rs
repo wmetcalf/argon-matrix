@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{self, Read};
 
 use crate::config::Config;
-use crate::dsl::{parse_ruleset_with, DslError};
+use crate::dsl::{parse_bundle, DslError};
 use crate::hashindex::{HashAnchor, HashIndex};
 use crate::matcher::{CmpOp, Matcher, RegexEngine};
 use crate::model::{Document, Node, Selector, Value};
@@ -20,6 +20,7 @@ use crate::rule::{
     Condition, Detection, ForBinding, ForQuant, IntExpr, Level, OnMissing, Predicate, Quant, Rule,
     SameGroup, Scope, StateOp,
 };
+use crate::scoring::ScoredDetection;
 use crate::state::StateStore;
 
 #[derive(Debug, thiserror::Error)]
@@ -49,6 +50,7 @@ pub enum BuildError {
 #[derive(Debug)]
 pub struct RuleSet {
     rules: Vec<Rule>,
+    scoring: crate::scoring::Policy,
     /// MPM over atoms from `Selector::Any`/`Path` predicates — scanned against
     /// every node. `any_atom_rule` maps each atom index → rule.
     any_mpm: Mpm,
@@ -207,8 +209,111 @@ impl RuleSet {
     /// Parse + compile a JSON ruleset with an explicit [`Config`] (the same
     /// config governs both regex/matcher compilation and the MPM backend).
     pub fn from_json_with(json: &str, config: &Config) -> Result<Self, BuildError> {
-        let rules = parse_ruleset_with(json, config)?;
-        Ok(Self::compile_with(rules, config)?)
+        let (rules, mut scoring) = parse_bundle(json, config)?;
+        let mut rs = Self::compile_with(rules, config)?;
+        scoring.bind(&rs.rules);
+        rs.scoring = scoring;
+        Ok(rs)
+    }
+
+    /// Preserve legacy matching on repeated JSON keys, but withhold discounts.
+    pub fn parse_input_json(&self, json: &str) -> serde_json::Result<Document> {
+        if self.scoring.is_empty() {
+            return Ok(Document::from_json(&serde_json::from_str(json)?));
+        }
+        match crate::strict_json::parse(json) {
+            Ok(value) => Ok(Document::from_json(&value)),
+            Err(_) => {
+                let mut doc = Document::from_json(&serde_json::from_str(json)?);
+                doc.ambiguous_input = true;
+                Ok(doc)
+            }
+        }
+    }
+
+    /// Score external findings in input order. No aggregation or rounding.
+    pub fn score_findings(
+        &self,
+        findings: &[crate::scoring::Finding],
+    ) -> Result<Vec<crate::scoring::Decision>, &'static str> {
+        if findings
+            .iter()
+            .any(|f| !f.score.is_finite() || f.score < 0.0 || f.rule_id.is_empty())
+        {
+            return Err("invalid finding id or score");
+        }
+        let mut decisions: Vec<_> = findings.iter().map(|f| self.scoring.apply(f)).collect();
+        if self.scoring.require_all && decisions.iter().any(|d| d.override_id.is_none()) {
+            for decision in &mut decisions {
+                decision.score = decision.original;
+                decision.override_id = None;
+            }
+        }
+        Ok(decisions)
+    }
+
+    /// Apply score overrides after matching. Plain scan APIs retain raw scores.
+    pub fn scan_scored(&self, doc: &Document) -> Vec<ScoredDetection> {
+        self.score_hits(doc, self.scan(doc))
+    }
+
+    pub(crate) fn score_hits(&self, doc: &Document, hits: Vec<Detection>) -> Vec<ScoredDetection> {
+        let mut out: Vec<_> = hits
+            .into_iter()
+            .map(|detection| ScoredDetection {
+                detection,
+                score_adjustment: None,
+            })
+            .collect();
+        if self.scoring.is_empty()
+            || out.is_empty()
+            || doc.ambiguous_input
+            || (self.limits.max_node_bytes.is_some()
+                && doc
+                    .nodes
+                    .iter()
+                    .any(|n| node_over_limit(n, self.limits.max_node_bytes)))
+        {
+            return out;
+        }
+        let mut indices = std::collections::HashMap::<_, Vec<usize>>::new();
+        for (i, d) in out.iter().enumerate() {
+            if let Some(ri) = self.scoring.native_index(&d.rule_id) {
+                indices.entry(ri).or_default().push(i);
+            }
+        }
+        for (ri, idx) in indices {
+            let rule = &self.rules[ri];
+            let complete = rule.scope.is_none()
+                && rule.same.is_empty()
+                && !doc.ambiguous_paths
+                && rule
+                    .predicates
+                    .iter()
+                    .all(|p| p.matcher.produced_captures().is_empty());
+            let mut paths = Vec::new();
+            if complete && self.scoring.needs_paths(&rule.id) {
+                for n in &doc.nodes {
+                    if rule
+                        .predicates
+                        .iter()
+                        .any(|p| p.selector.matches(n) && p.matcher.is_match(&n.value))
+                    {
+                        paths.push(n.path.clone());
+                    }
+                }
+            }
+            let first = &mut out[idx[0]];
+            self.scoring
+                .apply_native(doc, first, complete.then_some(&paths));
+            let decision = first.score_adjustment.clone();
+            let risk = first.risk_score;
+            for &i in &idx[1..] {
+                out[i].detection.risk_score = risk;
+                out[i].score_adjustment.clone_from(&decision);
+            }
+        }
+        out
     }
 
     /// Compile rules with the default [`Config`].
@@ -314,6 +419,7 @@ impl RuleSet {
             .collect();
 
         Ok(RuleSet {
+            scoring: Default::default(),
             rules,
             any_mpm,
             any_atom_rule,
